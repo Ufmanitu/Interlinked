@@ -1,10 +1,13 @@
 // S040 tesztek: receptek (adat, validáció), craft-ellenőrzés, atomi craft, állomás/skill, hely, fuzz.
+// S082 'shard:' tesztek a fájl végén (6 fájl/lépés; S185 körül külön test-shard.js).
 import { test, assert, eq } from './test-index.js';
 import { createI18n, addTexts, auditTexts } from './i18n.js';
 import { BASE_TEXTS } from './data-text.js';
 import { ITEM_TEXTS, ITEM_TEXT_PREFIX, createItemRegistry } from './data-items.js';
 import { RECIPE_DEFS } from './data-recipes.js';
 import { createInventory, addItem, countItem, usedSlots, inventoryState, hasItem } from './game-inventory.js';
+import { SHARD_CONFIG, SHARD_REASONS, SHARD_TEXTS, createShardSystem, onShard, shardColliders, shardSpot, canPlaceShard, placeShard, shardPreviews, stepShardInput, shardState, restoreShards, registerShardSave } from './game-shard.js';
+import { visibleShards, drawShard, drawShardPreview } from './render-shard.js';
 import { CRAFT_LIMITS, validateRecipeDef, createRecipeRegistry, getRecipe, auditRecipes, recipesAt, craftCheck, maxCraftable, craft, craftList } from './game-crafting.js';
 
 const IREG = createItemRegistry();
@@ -152,4 +155,85 @@ test('crafting: 4000 véletlen művelet – összeg-tartás a recept szerint, at
     return log.join(',') + '|' + snap(v);
   };
   eq(run(7), run(7), 'determinisztikus'); assert(run(7) !== run(8));
+});
+
+const MIN = SHARD_CONFIG.minDistTiles * SHARD_CONFIG.tile;
+const ENV = (o = {}) => ({ regionAt: tx => (tx < 0 ? null : 'r' + Math.floor(tx / 400)), solidAt: () => false, walls: [], players: [], keepOut: [], inInstance: false, ...o });
+const withShards = n => { const v = inv(40); for (let i = 0; i < n; i++) addItem(v, 'shard', 1); return v; };
+
+test('shard: recept kézzel craftolható, szövegek HU/EN teljesek minden okra', () => {
+  const rec = getRecipe(RREG, 'shard'); assert(rec && rec.station === null);
+  const v = inv(8); for (const e of rec.inputs) addItem(v, e.item, e.n);
+  eq(craft(v, rec, null).ok, true); eq(countItem(v, 'shard'), 1); eq(usedSlots(v), 1);
+  for (const l of ['hu', 'en']) for (const k of ['shard.ok', 'save.err.shard', ...SHARD_REASONS.map(r => 'shard.r.' + r)]) assert(SHARD_TEXTS[l][k], l + ' ' + k);
+});
+test('shard: érvényes hely – instance, régió, 1–2/régió, 80 tile, Sorskő, foglalt hely', () => {
+  const s = createShardSystem(), v = withShards(5);
+  eq(canPlaceShard(s, NaN, 0, ENV()).reason, 'pos'); eq(canPlaceShard(s, 100, 100, ENV({ inInstance: true })).reason, 'instance');
+  eq(canPlaceShard(s, 100, 100, null).reason, 'instance'); eq(canPlaceShard(s, -100, 100, ENV()).reason, 'region');
+  eq(canPlaceShard(s, 100, 100, ENV({ regionAt: () => { throw new Error('x'); } })).reason, 'region');
+  eq(canPlaceShard(s, 100, 100, ENV({ solidAt: undefined })).reason, 'blocked');
+  eq(canPlaceShard(s, 112, 112, ENV({ solidAt: (tx, ty) => tx === 2 && ty === 2 })).reason, 'blocked', 'a talp körüli gyűrű is');
+  eq(canPlaceShard(s, 112, 112, ENV({ walls: [{ x: 110, y: 100, w: 8, h: 8 }] })).reason, 'blocked');
+  eq(canPlaceShard(s, 112, 112, ENV({ players: [{ x: 112, y: 104 }] })).reason, 'blocked');
+  eq(canPlaceShard(s, 5000, 100, ENV({ keepOut: [{ x: 4000, y: 100, r: 640 }] })).reason, 'village');
+  eq(placeShard(s, v, 1000, 1000, ENV()).ok, true);
+  eq(canPlaceShard(s, 1000 + MIN - 1, 1000, ENV()).reason, 'near'); eq(canPlaceShard(s, 1000 + MIN, 1000, ENV()).ok, true);
+  eq(placeShard(s, v, 1000 + MIN, 1000, ENV()).ok, true);
+  eq(canPlaceShard(s, 1000 + 2 * MIN, 1000, ENV()).reason, 'regionfull');
+  eq(canPlaceShard(s, 13000, 1000, ENV()).ok, true, 'másik régióban van hely');
+  eq(canPlaceShard(createShardSystem({ maxShards: 0 }), 100, 100, ENV()).reason, 'limit');
+});
+test('shard: felállítás atomi, esemény, ütköző', () => {
+  const s = createShardSystem(), got = []; onShard(s, () => { throw new Error('x'); }); onShard(s, e => got.push(e));
+  eq(placeShard(s, inv(), 500, 500, ENV()).reason, 'item');
+  const v = withShards(1), b = snap(v);
+  eq(placeShard(s, v, 500, 500, ENV({ inInstance: true })).ok, false); eq(snap(v), b); eq(s.list.length, 0); eq(s.version, 0);
+  eq(placeShard(s, v, 500, 500, ENV()).ok, true); eq(countItem(v, 'shard'), 0); eq(got.length, 1); eq(s.version, 1);
+  const c = shardColliders(s); eq(c.length, 1); eq(c[0].x, 484); eq(c[0].y, 484);
+});
+const rig = (o = {}) => ({ ui: { players: [{ cursor: 0, mark: -1, wasOpen: true }, { cursor: 0, mark: -1, wasOpen: true }] }, menus: { open: [true, false] }, inventories: [withShards(1), withShards(1)], players: [{ x: 600, y: 600 }, { x: 700, y: 600 }], facings: ['up', { x: 1, y: 0 }], env: ENV(), ...o });
+test('shard: előnézet zöld/piros és felállítás a menüből', () => {
+  const s = createShardSystem(), c = rig(), raws = [{ ability1: true, ability1Pressed: true }, { ability1Pressed: true }];
+  let p = shardPreviews(s, c); eq(p.length, 1); eq(p[0].player, 0); eq(p[0].ok, true); eq(p[0].y < 600, true);
+  p = shardPreviews(s, rig({ env: ENV({ solidAt: () => true }) })); eq(p[0].ok, false); eq(p[0].reason, 'blocked');
+  c.ui.players[0].mark = 0; eq(shardPreviews(s, c).length, 0); eq(stepShardInput(s, c, raws).events.length, 0); c.ui.players[0].mark = -1;
+  c.ui.players[0].wasOpen = false; let r = stepShardInput(s, c, raws); eq(r.events.length, 0); eq(r.raws[0].ability1Pressed, false); c.ui.players[0].wasOpen = true;
+  r = stepShardInput(s, c, raws); eq(r.events[0].type, 'place'); eq(r.raws[0].ability1Pressed, false); eq(r.raws[1].ability1Pressed, true, 'zárt menü: érintetlen'); eq(raws[0].ability1Pressed, true);
+  eq(countItem(c.inventories[0], 'shard'), 0); eq(countItem(c.inventories[1], 'shard'), 1);
+  c.menus.open = [false, true]; r = stepShardInput(s, c, raws); eq(r.events[0].type, 'place-fail'); eq(r.events[0].reason, 'near'); eq(countItem(c.inventories[1], 'shard'), 1);
+  eq(shardSpot({ x: 0, y: 0 }, 'szemét').y > 0, true); eq(shardSpot(null, 'up'), null);
+});
+test('shard: mentés-körút, atomi visszatöltés, szekció', () => {
+  const s = createShardSystem(), v = withShards(2); placeShard(s, v, 1000, 1000, ENV()); placeShard(s, v, 13000, 1000, ENV());
+  const st = JSON.parse(JSON.stringify(shardState(s))), n = createShardSystem(); eq(restoreShards(n, st), true); eq(JSON.stringify(shardState(n)), JSON.stringify(st));
+  const before = JSON.stringify(shardState(n));
+  const bad = [null, {}, { ...st, v: 2 }, { ...st, next: 0 }, { ...st, next: 2 }, { ...st, list: 'x' }, { ...st, list: [st.list[0], st.list[0]] }, { ...st, list: [['s1', NaN, 0, 'a']] }, { ...st, list: [['x', 0, 0, 'a']] }, { ...st, list: [['s1', 0, 0, '']] }, { ...st, list: [st.list[0], null] }];
+  for (const b of bad) { eq(restoreShards(n, b), false, JSON.stringify(b)); eq(JSON.stringify(shardState(n)), before); }
+  const sec = []; registerShardSave(sec); registerShardSave(sec); eq(sec.length, 1);
+  eq(sec[0].has({}), false); eq(sec[0].ok(sec[0].cap({ shards: s })), true); eq(sec[0].put({ shards: createShardSystem() }, st), true);
+});
+test('shard: rajz – zöld/piros, nézeten kívül nincs', () => {
+  const log = []; const ctx = new Proxy({}, { get: (o, k) => (k in o ? o[k] : () => {}), set: (o, k, val) => { if (k === 'strokeStyle') log.push(val); o[k] = val; return true; } });
+  const pv = ok => [{ x: 100, y: 100, ok, reason: ok ? null : 'near', radius: 544 }];
+  eq(drawShardPreview(ctx, pv(true), 0, 0, 480, 540, k => k), 1); const g = log.pop();
+  eq(drawShardPreview(ctx, pv(false), 0, 0, 480, 540, k => k), 1); assert(g !== log.pop(), 'más szín');
+  eq(drawShardPreview(ctx, pv(true), 5000, 0, 480, 540, k => k), 0);
+  const s = createShardSystem(); placeShard(s, withShards(1), 500, 500, ENV());
+  const list = visibleShards(s, 0, 0, 960, 540); eq(list.length, 1); drawShard(ctx, list[0], 0, 0); eq(visibleShards(s, 9000, 0, 960, 540).length, 0);
+});
+test('shard: 600 kockás smoke két játékossal – invariánsok, determinizmus', () => {
+  const run = () => {
+    let seed = 82; const rnd = n => { seed = (seed * 1664525 + 1013904223) >>> 0; return (seed >>> 8) % n; };
+    const s = createShardSystem(), c = rig({ menus: { open: [true, true] }, inventories: [withShards(8), withShards(8)] });
+    for (let f = 0; f < 600; f++) {
+      for (const p of c.players) { p.x = rnd(30000); p.y = rnd(8000); }
+      stepShardInput(s, c, [{ ability1Pressed: rnd(2) === 0 }, { ability1Pressed: rnd(2) === 0 }]);
+      eq(countItem(c.inventories[0], 'shard') + countItem(c.inventories[1], 'shard') + s.list.length, 16);
+      for (const a of s.list) { assert(Number.isFinite(a.x + a.y)); assert(s.list.filter(b => b.region === a.region).length <= SHARD_CONFIG.perRegion); for (const b of s.list) assert(a === b || Math.hypot(a.x - b.x, a.y - b.y) >= MIN); }
+    }
+    assert(s.list.length >= 2);
+    return JSON.stringify(shardState(s));
+  };
+  eq(run(), run());
 });

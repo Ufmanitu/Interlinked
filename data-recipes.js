@@ -15,4 +15,6 @@ export const RECIPE_DEFS = [
   { id: 'workbench', inputs: [{ item: 'wood', n: 6 }, { item: 'stone', n: 2 }, { item: 'fiber', n: 4 }], output: { item: 'workbench', n: 1 }, station: null, skill: null },
   { id: 'cookfire',  inputs: [{ item: 'wood', n: 3 }, { item: 'stone', n: 4 }],                          output: { item: 'cookfire', n: 1 },  station: null, skill: null },
   { id: 'furnace',   inputs: [{ item: 'stone', n: 10 }, { item: 'wood', n: 4 }],                         output: { item: 'furnace', n: 1 },   station: 'MUNKAPAD', skill: null },
+  // S082 Sorsszilánk: réti (régiós) nyersanyagból, kézzel; a felállítás szabályai: game-shard.js
+  { id: 'shard',     inputs: [{ item: 'stone', n: 8 }, { item: 'wood', n: 8 }, { item: 'herb', n: 8 }, { item: 'fiber', n: 10 }], output: { item: 'shard', n: 1 }, station: null, skill: null },
 ];
