@@ -1,4 +1,13 @@
 import { test, assert } from './test-index.js';
+import { createShardSystem, placeShard, shardState, restoreShards, shardColliders, SHARD_SECTION } from './game-shard.js';
+import { SHARDFIELD_CONFIG, SHARDFIELD_TEXTS, createShardFields, syncShardFields, activeField, activeShare, shardFieldL, spawnSafeZones, respawnPoint, stepShardFields, reconcileCheckpoint, shardStationTags, shardProvider, CHECKPOINT_SECTION, registerCheckpointSave } from './game-shardfield.js';
+import { createRevive } from './game-revive.js';
+import { createInventory, addItem } from './game-inventory.js';
+import { createItemRegistry } from './data-items.js';
+import { createTetherSystem, stepTetherSystem } from './tether-system.js';
+import { createPlayer } from './game-player.js';
+import { createSplitView, stepSplitView } from './game-splitview.js';
+import { drawSorskoRing, ringVisible } from './render-sorsko.js';
 import { FIELD_CONFIG, lerp, toL, sanitizeField, setFieldRadius, fieldValue, fieldShare, fieldEffectiveL, fieldL } from './game-field.js';
 
 const close = (a, b, e = 1e-9) => Math.abs(a - b) <= e;
@@ -158,4 +167,118 @@ test('field: sétáló pár: L_eff folytonos, kint L_normal, bent L_falu', () =>
     if (Math.abs(x - f.x) < 100) assert(L.x === 1200, 'bent');
   }
   assert(maxJump < 2, 'nincs ugrás az átmenetnél: ' + maxJump);
+});
+
+// --- S083: szilánk-mező (game-shardfield.js) ---
+const ENV = { regionAt: () => 'r', solidAt: () => false, walls: [], players: [], keepOut: [], inInstance: false };
+const SX = 5000, SY = 1000, R = 17 * 32;
+function rig(spots = [[SX, SY]]) {
+  const shards = createShardSystem(), inv = createInventory(createItemRegistry(), 8);
+  const home = { id: 'sorsko', field: sanitizeField({ id: 'sorsko', x: 0, y: 0, radius: 640 }), x: 0, y: 0 };
+  const sf = createShardFields(shards, home);
+  for (const [x, y] of spots) { addItem(inv, 'shard', 1); assert(placeShard(shards, inv, x, y, ENV).ok, 'felállítás'); }
+  syncShardFields(sf);
+  return { shards, sf, rv: createRevive({ checkpoint: { id: 'sorsko', x: 0, y: 0 } }) };
+}
+const pair = (x, y, d = 60) => [{ x: x - d / 2, y }, { x: x + d / 2, y }];
+const step = (r, players, dt = 1 / 60, o = {}) => stepShardFields(r.sf, { players, revival: r.rv, isFree: () => true, alive: true, ...o }, dt);
+
+test('shardfield: zóna = kis kör 15–20 tile sugárral a FieldSystemben; követi a listát', () => {
+  const r = rig([]);
+  assert(r.sf.zones.length === 0);
+  const inv = createInventory(createItemRegistry(), 4); addItem(inv, 'shard', 1); placeShard(r.shards, inv, SX, SY, ENV);
+  assert(syncShardFields(r.sf) === true && syncShardFields(r.sf) === false);
+  const f = r.sf.zones[0].field;
+  assert(f.radius === R && R >= 15 * 32 && R <= 20 * 32 && f.band === SHARDFIELD_CONFIG.bandTiles * 32 && f.L.x === 2 * R && f.x === SX && f.y === SY);
+  assert(restoreShards(r.shards, { v: 1, next: 1, list: [] })); syncShardFields(r.sf);
+  assert(r.sf.zones.length === 0, 'betöltés után is követi');
+});
+test('shardfield: L_eff a zónában = átmérő, kint L_normal, egy játékos kint = L_normal; Sorskő marad', () => {
+  const r = rig(), L = shardFieldL(r.sf, () => LN);
+  assert(L(pair(SX, SY)).x === 2 * R && L(pair(SX, SY)).y === 2 * R, 'bent');
+  assert(L(pair(3000, 3000)).x === LN.x && L(pair(3000, 3000)).y === LN.y, 'vadon');
+  assert(L([{ x: SX, y: SY }, { x: SX + 900, y: SY }]).y === LN.y, 'a társ kint');
+  assert(L(pair(0, 0)).x === 1280 && activeField(r.sf, ...pair(0, 0)) === r.sf.home.field, 'Sorskő');
+  assert(activeField(r.sf, ...pair(SX, SY)).id === 's1' && activeShare(r.sf, ...pair(SX, SY)) === 1 && activeShare(r.sf, ...pair(3000, 3000)) === 0);
+  const band = activeShare(r.sf, ...pair(SX, SY + R - 96, 0));
+  assert(close(band, 0.5), 'sáv közepe: ' + band);
+  const z = spawnSafeZones(r.sf);
+  assert(z.length === 2 && z[1].x === SX && z[1].r === R + SHARDFIELD_CONFIG.safeMargin, 'spawn-tiltás');
+});
+test('shardfield: checkpoint a mezőbe lépő párnak, automata mentés várakozási idővel', () => {
+  const r = rig([[SX, SY], [SX + 3000, SY]]);
+  assert(step(r, pair(0, 0)).length === 0, 'a Sorskő már a pont');
+  assert(step(r, [{ x: SX, y: SY }, { x: SX + 900, y: SY }]).length === 0, 'egyedül nem');
+  assert(step(r, pair(SX, SY), 1 / 60, { alive: false }).length === 0, 'elesett párnál nem');
+  let ev = step(r, pair(SX, SY));
+  assert(ev.map(e => e.type + ':' + e.id).join() === 'checkpoint:s1,save:s1', JSON.stringify(ev));
+  assert(r.rv.checkpoint.id === 's1' && r.rv.checkpoint.x === SX && r.rv.checkpoint.y === SY + 48);
+  assert(step(r, pair(SX, SY)).length === 0, 'nem ismétlődik');
+  assert(step(r, pair(3000, 3000)).length === 0 && r.rv.checkpoint.id === 's1', 'vadonban marad');
+  ev = step(r, pair(SX + 3000, SY));
+  assert(ev.length === 1 && ev[0].id === 's2', 'a mentés várakozik');
+  let saves = 0;
+  for (let i = 0; i < 660; i++) saves += step(r, pair(SX + 3000, SY)).filter(e => e.type === 'save').length;
+  assert(saves === 1, 'a várakozás után egyszer: ' + saves);
+  ev = step(r, pair(0, 0));
+  assert(ev.length === 1 && ev[0].id === 'sorsko' && r.rv.checkpoint.x === 0, 'vissza a Sorskőhöz, mentés nélkül');
+});
+test('shardfield: érkezési pont – foglalt helynél másik jelölt, ha nincs, a régi pont marad', () => {
+  const r = rig(), s = r.shards.list[0];
+  const p = respawnPoint(r.sf, s, (x, y) => y < SY);
+  assert(p && p.y < SY, 'a szilánk fölött');
+  assert(respawnPoint(r.sf, s, () => false) === null);
+  assert(respawnPoint(r.sf, s, (x, y) => !(x > SX && y > SY)).y < SY, 'a jobb oldali helyet is ellenőrzi');
+  assert(step(r, pair(SX, SY), 1, { isFree: () => false }).length === 0 && r.rv.checkpoint.id === 'sorsko');
+  assert(step(r, pair(SX, SY)).length === 2, 'később sikerül');
+});
+test('shardfield: kis craft-állomás – TAG a szilánk mellett, interakció-forrás', () => {
+  const r = rig();
+  assert(shardStationTags(r.sf, { x: SX, y: SY + 60 }).has('MUNKAPAD'));
+  assert(shardStationTags(r.sf, { x: SX, y: SY + 90 }).size === 0 && shardStationTags(r.sf, null).size === 0);
+  const keep = shardStationTags(r.sf, { x: 0, y: 0 }, new Set(['KEMENCE']));
+  assert(keep.size === 1 && keep.has('KEMENCE'));
+  const out = shardProvider(r.sf)({ x: SX - 10, y: SY, w: 20, h: 20 }, [], {});
+  assert(out.length === 1 && out[0].kind === 'shard' && out[0].action === 'use' && out[0].key === 'shard:s1' && out[0].rect.w === 32);
+  assert(shardProvider(r.sf)({ x: 0, y: 0, w: 10, h: 10 }, [], {}).length === 0);
+});
+test('shardfield: mentés – checkpoint-szekció, atomi, egyeztetés, HU/EN, gyűrű-rajz', () => {
+  const r = rig(); step(r, pair(SX, SY));
+  const ctx = { shards: r.shards, revival: r.rv };
+  const d = JSON.parse(JSON.stringify(CHECKPOINT_SECTION.cap(ctx))), sd = JSON.parse(JSON.stringify(shardState(r.shards)));
+  const n = { shards: createShardSystem(), revival: createRevive({ checkpoint: { id: 'sorsko', x: 0, y: 0 } }) };
+  assert(CHECKPOINT_SECTION.put(n, d) === false && n.revival.checkpoint.id === 'sorsko', 'szilánk nélkül nem');
+  assert(SHARD_SECTION.put(n, sd) && CHECKPOINT_SECTION.put(n, d) && n.revival.checkpoint.id === 's1' && n.revival.checkpoint.y === d.y);
+  for (const bad of [null, {}, { ...d, v: 2 }, { ...d, id: 'x' }, { ...d, id: 's9' }, { ...d, x: NaN }, { ...d, y: 1e12 }]) assert(CHECKPOINT_SECTION.put(n, bad) === false && n.revival.checkpoint.id === 's1', JSON.stringify(bad));
+  assert(CHECKPOINT_SECTION.has(ctx) && !CHECKPOINT_SECTION.has({}));
+  const sec = []; registerCheckpointSave(sec); registerCheckpointSave(sec); assert(sec.length === 1);
+  assert(reconcileCheckpoint(r.sf, r.rv) === false);
+  restoreShards(r.shards, { v: 1, next: 2, list: [] });
+  assert(reconcileCheckpoint(r.sf, r.rv) === true && r.rv.checkpoint.id === 'sorsko' && r.sf.savePending === false);
+  for (const l of ['hu', 'en']) assert(SHARDFIELD_TEXTS[l]['save.err.checkpoint']);
+  const z = rig().sf.zones[0], ctx2d = new Proxy({}, { get: (o, k) => (k in o ? o[k] : () => {}) });
+  assert(ringVisible(z, SX - 480, SY - 270 - R, 960, 540) && drawSorskoRing(ctx2d, z, 0.5, SX - 480, SY - 270 - R, 960, 540) === true);
+});
+test('shardfield: 600 kocka két játékossal – póráz a zónában/kint, osztott kép, nincs NaN, determinizmus', () => {
+  const run = () => {
+    const r = rig(), P = [createPlayer(0, SX - 40, SY + 60), createPlayer(1, SX + 40, SY + 60)];
+    const walls = shardColliders(r.shards), sys = createTetherSystem({ walls, L: shardFieldL(r.sf, () => LN), k: 0.5 });
+    const split = createSplitView(P);
+    let wide = false, split2 = false;
+    for (let f = 0; f < 600; f++) {
+      const d = f < 150 ? 1 : f < 300 ? 0 : -1;
+      const before = Math.abs(P[0].y - P[1].y), lb = sys.cfg.L(P);
+      stepTetherSystem(sys, P, [{ x: 0, y: -d }, { x: 0, y: d }], 1 / 60);
+      stepShardFields(r.sf, { players: P, revival: r.rv, isFree: () => true, alive: true }, 1 / 60);
+      stepSplitView(split, P, 1 / 60, undefined, LN, activeShare(r.sf, ...P) <= 0);
+      for (const p of P) assert(Number.isFinite(p.x) && Number.isFinite(p.y), 'NaN');
+      const dy = Math.abs(P[0].y - P[1].y);
+      assert(dy <= Math.max(lb.y, sys.L.y, before) + 1e-6, 'táv > L_eff @' + f + ' ' + dy);
+      if (dy > LN.y + 20) { wide = true; if (!split.merge.on) split2 = true; }
+    }
+    assert(wide && split2, 'a zónában L_normal-nál messzebb, osztott képpel');
+    assert(r.rv.checkpoint.id === 's1');
+    return JSON.stringify(P.map(p => [p.x, p.y]));
+  };
+  assert(run() === run(), 'determinisztikus');
 });

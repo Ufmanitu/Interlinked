@@ -62,8 +62,8 @@ test('tools: tagSources – a tag forrásai tárgy / képesség / faj / kaszt (a
 
 test('tools: kézi elérhetőség – a node-drop és a kézi receptek zárlata; állomásos recept csak az állomással; skill-es recept nem; a tag-ek kaszt nélkül is megvannak', () => {
   const hand = handObtainable(SRC);
-  for (const id of ['wood', 'stone', 'fiber', 'herb', 'torch', 'axe', 'pickaxe', 'sickle', 'rope', 'workbench', 'cookfire']) assert(hand.has(id), id + ' kézzel elérhető');
-  assert(!hand.has('furnace') && !hand.has('shard'), 'kemence állomás nélkül / szilánk nem');
+  for (const id of ['wood', 'stone', 'fiber', 'herb', 'torch', 'axe', 'pickaxe', 'sickle', 'rope', 'workbench', 'cookfire', 'shard']) assert(hand.has(id), id + ' kézzel elérhető');
+  assert(!hand.has('furnace') && !hand.has('copper_ore'), 'kemence állomás nélkül / érc nem');
   assert(handObtainable(SRC, { stations: ['MUNKAPAD'] }).has('furnace'), 'kemence munkapaddal');
   const sk = handObtainable({ nodes: NODE_DEFS, items: ITEM_DEFS, recipes: [{ id: 'x', inputs: [{ item: 'wood', n: 1 }], output: { item: 'axe', n: 1 }, station: null, skill: { skill: 'mining', level: 5 } }] });
   assert(!sk.has('axe'), 'skill-es recept nem kézi');
@@ -89,7 +89,7 @@ test('tools: audit – hiányzó tárgy / tag / recept, állomásos és skill-es
   assert(mut(s => { s.recipes = s.recipes.filter(r => r.id !== 'rope'); }).includes('rope:norecipe'), 'norecipe');
   assert(mut(s => { s.recipes.find(r => r.id === 'rope').station = 'MUNKAPAD'; }).includes('rope:station'), 'station');
   assert(mut(s => { s.recipes.find(r => r.id === 'axe').skill = { skill: 'mining', level: 3 }; }).includes('axe:skill'), 'skill');
-  assert(mut(s => { s.recipes.find(r => r.id === 'torch').inputs.push({ item: 'shard', n: 1 }); }).includes('torch:inputs'), 'inputs');
+  assert(mut(s => { s.recipes.find(r => r.id === 'torch').inputs.push({ item: 'copper_ore', n: 1 }); }).includes('torch:inputs'), 'inputs');
   assert(mut(s => { s.nodes = []; }).includes('torch:inputs'), 'node-drop nélkül nincs alapanyag');
   eq(auditToolkit(null).length, TOOLKIT.length); eq(auditToolkit(SRC, []).length, 0);
   eq(JSON.stringify(SRC), orig);
