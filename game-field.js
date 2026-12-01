@@ -1,8 +1,10 @@
 // S026: FieldSystem logika (Sorskő-mező). Tiszta logika, DOM/canvas nélkül.
 // f(p): 1 a mező belsejében, 0 a határon kívül, a határsávban (a határ BELSŐ oldalán) lineárisan 1 -> 0.
 // L_eff = lerp(L_normal, L_falu, min(f(A), f(B)))  (tengelyenként)
+// S084 (GDD 5.3), több mező: s_k = min(f_k(A), f_k(B)), k* = argmax s_k, L_eff = lerp(L_normal, d_k*, s_k*).
+// A mezők nem adódnak össze: mindig egyetlen mező számít, az, amelyikben a PÁR együtt a leginkább benne van.
 
-export const FIELD_CONFIG = { tile: 32, bandTiles: 8, maxRadius: 1e6 };
+export const FIELD_CONFIG = { tile: 32, bandTiles: 8, maxRadius: 1e6, tieEps: 1e-9 };
 
 const num = (v) => typeof v === 'number' && Number.isFinite(v);
 
@@ -73,4 +75,27 @@ export function fieldEffectiveL(field, a, b, lNormal) {
 // cfg.L-be köthető függvény (players -> L_eff): tether-system resolveL / game-splitview normalL formátum
 export function fieldL(field, lNormal) {
   return (players) => fieldEffectiveL(field, players && players[0], players && players[1], lNormal);
+}
+
+// k* = argmax s_k -> {field, share}. Egyenlő (tieEps-en belüli) pozitív s-nél a nagyobb L-ű (L.x + L.y) mező
+// nyer, azonos méretnél a listában korábbi. Ha minden s = 0 (vadon, vagy a két játékos külön mezőben):
+// {field: fallback, share: 0}. A hibás (null) listaelemek kimaradnak.
+export function bestField(fields, a, b, fallback = null) {
+  let best = fallback, share = 0;
+  if (Array.isArray(fields)) {
+    for (const f of fields) {
+      if (!f || !f.L) continue;
+      const s = fieldShare(f, a, b);
+      if (s <= 0) continue;
+      const higher = s > share + FIELD_CONFIG.tieEps;
+      const tie = !higher && share > 0 && s >= share - FIELD_CONFIG.tieEps;
+      if (share <= 0 || higher || (tie && f.L.x + f.L.y > best.L.x + best.L.y)) { best = f; share = s; }
+    }
+  }
+  return { field: best, share };
+}
+
+// L_eff több mezővel {x,y} | null (hibás L_normal -> null)
+export function multiFieldEffectiveL(fields, a, b, lNormal) {
+  return fieldEffectiveL(bestField(fields, a, b).field, a, b, lNormal);
 }

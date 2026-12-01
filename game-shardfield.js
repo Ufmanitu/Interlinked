@@ -1,10 +1,11 @@
 // game-shardfield.js – Szilánk-mező (S083; tiszta logika, DOM nélkül; importja: game-field, game-sorsko, game-shard, game-revive).
 // Minden felállított Sorsszilánk egy kis póráz nélküli kör ugyanazzal a FieldSystem-mel (game-field.js).
-// Az aktív mező az, amelyikben a PÁR közös értéke s = min(f(A), f(B)) a legnagyobb (egyenlőnél / mindenhol 0-nál a Sorskő).
-// A mezők a felállítás szabályai miatt nem fedik egymást; az átfedés általános esete és tesztjei az S084.
+// Az aktív mező az, amelyikben a PÁR közös értéke s = min(f(A), f(B)) a legnagyobb (S084: game-field bestField;
+// egyenlőnél a nagyobb mező, azonos méretnél a Sorskő, majd a korábbi szilánk; mindenhol 0-nál a Sorskő).
+// Átfedés a Sorskő fejlesztése után lehet: a mezők nem adódnak össze, mindig egyetlen mező számít.
 // A mezőbe lépő pár checkpointot kap (game-revive setCheckpoint), szilánk-mezőnél 'save' esemény (automata mentés) is jön.
 // A szilánk mellett kis craft-állomás van (állomás-TAG, 'use' interakció).
-import { sanitizeField, fieldShare, fieldEffectiveL } from './game-field.js';
+import { sanitizeField, fieldShare, fieldEffectiveL, bestField } from './game-field.js';
 import { SORSKO_CONFIG } from './game-sorsko.js';
 import { shardFoot } from './game-shard.js';
 import { setCheckpoint } from './game-revive.js';
@@ -59,12 +60,7 @@ export function syncShardFields(sf) {
 }
 
 export function activeField(sf, a, b) {
-  let best = sf.home.field, share = fieldShare(best, a, b);
-  for (const z of sf.zones) {
-    const s = fieldShare(z.field, a, b);
-    if (s > share) { best = z.field; share = s; }
-  }
-  return best;
+  return bestField([sf.home.field, ...sf.zones.map(z => z.field)], a, b, sf.home.field).field;
 }
 export function activeShare(sf, a, b) { return fieldShare(activeField(sf, a, b), a, b); }
 
