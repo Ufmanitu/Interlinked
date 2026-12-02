@@ -1,4 +1,5 @@
-// render-fasttravel.js (S085) – a Sorsugrás cél-választója (a menü TÉRKÉP fülén, a térkép-adatok alatt) és a kérés/üzenet sáv (felül, középen).
+// render-fasttravel.js (S085, S086) – a Sorsugrás cél-választója (a menü TÉRKÉP fülén, a térkép-adatok alatt), a kérés/üzenet sáv (felül, középen),
+// S086: költség/hűtés sor a választóban, az átmenet elsötétítése (drawLeapFade) és a Sorsugrás-üzenet (drawLeapToast; a nézet-modell: game-leap leapView).
 // Importja: i18n (t), render-menu (menuPanelLayout, MENU_STYLE), game-fasttravel (fastTravelView). Nincs measureText: a szélesség becsült (monospace).
 import { t as defaultT } from './i18n.js';
 import { menuPanelLayout, MENU_STYLE } from './render-menu.js';
@@ -7,7 +8,8 @@ import { fastTravelView } from './game-fasttravel.js';
 export const FT_STYLE = Object.freeze({
   top: 96,       // a panelen belül: a választó teteje (a térkép 3 adat-sora fölötte marad)
   titleDy: 4, rowsDy: 18, rowH: 16, hintDy: 86, charW: 6, // 10 px-es monospace ≈ 6 px/kar.
-  bannerY: 88, bannerH: 40, toastH: 26, bannerPad: 14,
+  bannerY: 88, bannerH: 40, toastH: 26, bannerPad: 14, costDy: 98, // S086: a költség-sor a súgó alatt
+  fade: '#05060c', ring: '#7fd8ff', ringMax: 0.45, nameY: 0.5,
   ok: '#6fdc8c', bad: '#ff7a7a', warn: '#ffb45a', text: '#dfe8f5', dim: '#7f93b0', back: 'rgba(8,12,20,0.9)',
 });
 
@@ -26,9 +28,18 @@ export function wrapLines(text, maxChars, maxLines = 2) {
 
 const destName = (tr, x) => tr(x.nameKey, x.params);
 
-function drawChooser(ctx, L, view, color, tr, st, ms) {
+// S086: a költség/hűtés sor szövege és színe (lv = leapView) -> {text, ok}|null
+export function leapCostLine(lv, tr = defaultT) {
+  if (!lv || typeof lv !== 'object') return null;
+  const items = Array.isArray(lv.items) ? lv.items : [];
+  const cost = items.length ? tr('leap.cost', { items: items.map(x => tr('leap.item', { n: x.n, name: tr('item.' + x.item) })).join(', ') }) : tr('leap.cost.none');
+  const cd = lv.useCd ? (lv.cdLeft > 0 ? tr('leap.cd', { s: Math.ceil(lv.cdLeft) }) : tr('leap.ready')) : '';
+  return { text: cd ? cost + ' · ' + cd : cost, ok: lv.ready !== false };
+}
+
+function drawChooser(ctx, L, view, color, tr, st, ms, lv) {
   const x = L.x + ms.pad, w = L.w - 2 * ms.pad, y0 = L.y + st.top, chars = Math.floor(w / st.charW);
-  ctx.fillStyle = ms.back; ctx.fillRect(L.x + 2, y0 - 2, L.w - 4, st.hintDy + 22);
+  ctx.fillStyle = ms.back; ctx.fillRect(L.x + 2, y0 - 2, L.w - 4, st.hintDy + 38);
   ctx.fillStyle = ms.edge; ctx.fillRect(x, y0, w, 1);
   ctx.font = '10px monospace'; ctx.textBaseline = 'top'; ctx.textAlign = 'left';
   ctx.fillStyle = color; ctx.fillText(tr('ft.title'), x, y0 + st.titleDy);
@@ -56,16 +67,18 @@ function drawChooser(ctx, L, view, color, tr, st, ms) {
   }
   if (view.flash) { hint = tr(view.flash.key); hintColor = ms.bad; }
   if (hint) { ctx.fillStyle = hintColor; ctx.fillText(wrapLines(hint, chars, 1)[0], x, y0 + st.hintDy); }
+  const cl = view.ok || view.request ? leapCostLine(lv, tr) : null; // S086
+  if (cl) { ctx.fillStyle = cl.ok ? ms.dim : ms.bad; wrapLines(cl.text, chars, 2).forEach((l, k) => ctx.fillText(l, x, y0 + st.costDy + k * 11)); }
 }
 
-/** A térkép fülön lévő játékosok választója (a drawMenuPanels UTÁN) -> rajzolt panelek száma. fctx = {sf, players, inInstance, busy}; tabOf(i) -> térkép fül aktív. */
-export function drawFastTravelPanels(ctx, ft, fctx, tabOf, vw, vh, tr = defaultT, st = FT_STYLE, ms = MENU_STYLE) {
+/** A térkép fülön lévő játékosok választója (a drawMenuPanels UTÁN) -> rajzolt panelek száma. fctx = {sf, players, inInstance, busy}; tabOf(i) -> térkép fül aktív; lv = leapView (költség/hűtés sor; nélküle nincs sor). */
+export function drawFastTravelPanels(ctx, ft, fctx, tabOf, vw, vh, tr = defaultT, st = FT_STYLE, ms = MENU_STYLE, lv = null) {
   let n = 0;
   for (let i = 0; i < 2; i++) {
     if (typeof tabOf !== 'function' || !tabOf(i)) continue;
     const L = menuPanelLayout(i, vw, vh, ms), view = fastTravelView(ft, fctx, i);
     ctx.save();
-    drawChooser(ctx, L, view, ms.colors[i], tr, st, ms);
+    drawChooser(ctx, L, view, ms.colors[i], tr, st, ms, lv);
     ctx.restore();
     n++;
   }
@@ -100,4 +113,34 @@ export function drawFastTravelBanner(ctx, ft, vw, vh, tr = defaultT, st = FT_STY
   }
   ctx.restore();
   return n;
+}
+
+/** Az átmenet elsötétítése a teljes képen (a nézetek kompozíciója UTÁN, a HUD ELŐTT): fedés + kitáguló fonal-gyűrűk + a cél neve -> 1 vagy 0. */
+export function drawLeapFade(ctx, lv, vw, vh, tr = defaultT, st = FT_STYLE) {
+  if (!lv || !(lv.alpha > 0)) return 0;
+  const a = Math.min(lv.alpha, 1);
+  ctx.save();
+  ctx.globalAlpha = a; ctx.fillStyle = st.fade; ctx.fillRect(0, 0, vw, vh);
+  ctx.strokeStyle = st.ring; ctx.lineWidth = 2;
+  for (let k = 0; k < 3; k++) {
+    const q = ((lv.pulse || 0) + k / 3) % 1;
+    ctx.globalAlpha = a * (1 - q) * 0.6;
+    ctx.beginPath(); ctx.arc(vw / 2, vh / 2, 8 + q * Math.min(vw, vh) * st.ringMax, 0, Math.PI * 2); ctx.stroke();
+  }
+  if (lv.dest && a > 0.3) {
+    ctx.globalAlpha = a; ctx.font = '14px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#ffffff';
+    ctx.fillText(tr(lv.dest.nameKey, lv.dest.params), vw / 2, vh * st.nameY);
+  }
+  ctx.restore();
+  return 1;
+}
+
+/** A Sorsugrás üzenete (megérkezés / elutasítás oka) felül középen -> 1 vagy 0. */
+export function drawLeapToast(ctx, lv, vw, vh, tr = defaultT, st = FT_STYLE) {
+  const k = lv && lv.toast;
+  if (!k || !k.key) return 0;
+  ctx.save();
+  banner(ctx, [{ text: tr(k.key, k.dest ? { dest: destName(tr, k.dest) } : undefined), size: 12, y: st.toastH / 2, color: '#ffffff' }], st.toastH, k.ok ? st.ok : st.bad, vw, st);
+  ctx.restore();
+  return 1;
 }

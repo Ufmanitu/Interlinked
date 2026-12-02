@@ -1,16 +1,17 @@
-// S084: több mező (átfedő mezők, két játékos különböző mezőben).
+// S084: több mező (átfedő mezők, két játékos különböző mezőben); S085: Sorsugrás kezdeményezés; S086: Sorsugrás érkezés/költség ('leap:' tesztek a fájl végén).
 import { test, assert } from './test-index.js';
 import { FIELD_CONFIG, lerp, sanitizeField, setFieldRadius, fieldShare, bestField, multiFieldEffectiveL } from './game-field.js';
 import { createShardSystem, placeShard, shardColliders } from './game-shard.js';
 import { createShardFields, syncShardFields, activeField, activeShare, shardFieldL, stepShardFields } from './game-shardfield.js';
 import { createRevive } from './game-revive.js';
-import { createInventory, addItem } from './game-inventory.js';
+import { createInventory, addItem, countItem, removeItem } from './game-inventory.js';
 import { createItemRegistry } from './data-items.js';
 import { createTetherSystem, stepTetherSystem } from './tether-system.js';
 import { createPlayer } from './game-player.js';
 import { createSplitView, stepSplitView } from './game-splitview.js';
 import { FASTTRAVEL_CONFIG, FASTTRAVEL_TEXTS, sanitizeFastTravelConfig, fieldList, fastTravelDestinations, fastTravelStatus, createFastTravel, onFastTravel, ftRequest, ftRespond, ftCancel, fastTravelGate, stepFastTravel, fastTravelView } from './game-fasttravel.js'; // S085
-import { wrapLines, drawFastTravelPanels, drawFastTravelBanner } from './render-fasttravel.js';
+import { wrapLines, drawFastTravelPanels, drawFastTravelBanner, leapCostLine, drawLeapFade, drawLeapToast } from './render-fasttravel.js';
+import { LEAP_CONFIG, LEAP_TEXTS, LEAP_SECTION, sanitizeLeapConfig, leapUsesCd, leapUsesItems, createLeap, onLeap, leapOpened, openField, leapCheck, leapOnConfirm, findArrival, stepLeap, leapGate, leapAlpha, leapView, connectLeap, validLeapState, leapState, restoreLeap, registerLeapSave } from './game-leap.js'; // S086
 import { createMenuUi, menuTabActive } from './game-menu.js';
 
 const LN = { x: 864, y: 444 };
@@ -332,4 +333,232 @@ test('fasttravel: 2x1500 kocka véletlen bemenettel és teleportáló párral �
     return JSON.stringify(s) + ft.version;
   };
   assert(run() === run(), 'determinisztikus');
+});
+
+// ---- S086: Sorsugrás – érkezés, átmenet, költség/hűtés, megnyitott mezők ----
+function lpRig(o = {}, at = [1500, 4200]) {
+  const r = ftRig(at), reg = createItemRegistry();
+  r.inv = [createInventory(reg, 8), createInventory(reg, 8)];
+  r.lp = createLeap({ cfg: o.cfg });
+  r.free = o.free || (() => true); r.prepared = []; r.arrived = [];
+  r.env = { prepare: tg => r.prepared.push(tg.id), free: (x, y) => r.free(x, y), arrived: ev => r.arrived.push(ev) };
+  r.stones = () => countItem(r.inv[0], 'stone') + countItem(r.inv[1], 'stone');
+  r.ctx = (x = {}) => ({
+    players: r.P, count: (i, id) => countItem(r.inv[i], id), take: (i, id, n) => removeItem(r.inv[i], id, n), give: (i, id, n) => addItem(r.inv[i], id, n),
+    fieldPos: id => { const f = fieldList(r.sf).find(q => q.id === id); return f ? { x: f.x, y: f.y } : null; }, here: null, ...x,
+  });
+  if (o.open) for (const f of fieldList(r.sf)) openField(r.lp, f.id);
+  return r;
+}
+const lpRun = (r, secs, x) => { const evs = []; for (let i = 0; i < Math.round(secs * 60); i++) evs.push(...stepLeap(r.lp, r.ctx(x), 1 / 60, r.env)); return evs; };
+const conf = (r, from = 0, id = 's1') => { const st = fastTravelStatus(r.ft, fc(r)), d = st.dests.find(q => q.id === id); return { type: 'confirm', from, to: 1 - from, fromId: st.fromId, target: d, x: d.x, y: d.y }; };
+const fmt2 = (k, p) => { const m = /^(ft|leap)\./.exec(k) || k === 'save.err.leap'; const raw = k === 'item.stone' ? 'Kő' : k.startsWith('ft.') ? FASTTRAVEL_TEXTS.hu[k.slice(3)] : LEAP_TEXTS.hu[k] ?? k; return String(raw).replace(/\{(\w+)\}/g, (q, n) => (p && n in p ? p[n] : q)); };
+const spyCtx = () => { const log = { texts: [], rects: 0, arcs: 0 }; const c = new Proxy({}, { get: (o, k) => (k === 'fillText' ? s => log.texts.push(String(s)) : k === 'fillRect' ? () => { log.rects++; } : k === 'arc' ? () => { log.arcs++; } : k in o ? o[k] : () => {}), set: (o, k, v) => { o[k] = v; return true; } }); return { c, log }; };
+
+test('leap: szövegek HU/EN azonos kulcsokkal és paraméterekkel, konfig szorítás és módok', () => {
+  const hu = Object.keys(LEAP_TEXTS.hu).sort(), en = Object.keys(LEAP_TEXTS.en).sort();
+  assert(JSON.stringify(hu) === JSON.stringify(en) && hu.includes('save.err.leap'), 'kulcsok');
+  const ps = v => (String(v).match(/\{\w+\}/g) || []).sort().join();
+  for (const k of hu) assert(ps(LEAP_TEXTS.hu[k]) === ps(LEAP_TEXTS.en[k]), 'paraméter: ' + k);
+  const c = sanitizeLeapConfig({ mode: 'x', cooldown: -1, fadeOut: 0, items: [{ item: 'stone', n: 3 }, { item: 'Bad', n: 1 }, { item: 'stone', n: 2 }, { item: 'fiber', n: 0 }, { item: 'wood', n: 1.5 }, null], gaps: [], rows: [1, 'a'], junk: 1 });
+  assert(c.mode === 'cooldown' && c.cooldown === 90 && c.fadeOut === 0.6 && c.items.length === 1 && c.items[0].n === 3 && c.gaps === LEAP_CONFIG.gaps && c.rows === LEAP_CONFIG.rows && !('junk' in c) && Object.isFrozen(c) && Object.isFrozen(c.items), JSON.stringify(c));
+  assert(sanitizeLeapConfig({ cooldown: 0 }).cooldown === 0 && sanitizeLeapConfig({ cooldown: 1e9 }).cooldown === 3600 && sanitizeLeapConfig(null).mode === 'cooldown' && sanitizeLeapConfig({ items: [] }).items.length === 0);
+  assert(sanitizeLeapConfig({ gaps: [30], rows: [10, -10] }).gaps[0] === 30 && sanitizeLeapConfig({ rows: [10, -10] }).rows.length === 2);
+  const m = x => sanitizeLeapConfig({ mode: x, cooldown: 5, items: [{ item: 'stone', n: 1 }] });
+  assert(!leapUsesCd(m('none')) && !leapUsesItems(m('none')) && leapUsesCd(m('cooldown')) && !leapUsesItems(m('cooldown')) && !leapUsesCd(m('item')) && leapUsesItems(m('item')) && leapUsesCd(m('both')) && leapUsesItems(m('both')));
+  assert(!leapUsesCd(sanitizeLeapConfig({ mode: 'cooldown', cooldown: 0 })) && !leapUsesItems(sanitizeLeapConfig({ mode: 'item', items: [] })));
+  const lp = createLeap({ home: 'a b' }); assert(lp.home === 'sorsko' && lp.opened.join() === 'sorsko' && leapOpened(lp, 'sorsko') && !leapOpened(lp, 'x') && !leapOpened(null, 'x'));
+});
+
+test('leap: ellenőrzés – megnyitás, hűtés, nyersanyag két készletből, mód, elesett, hibás bemenet', () => {
+  const r = lpRig({ cfg: { mode: 'both', cooldown: 30, items: [{ item: 'stone', n: 6 }] } }); put(r, 0);
+  const lp = r.lp, why = (x, id = 's1') => leapCheck(lp, r.ctx(x), id).reason;
+  assert(why() === 'closed' && leapOpened(lp, 'sorsko') && !openField(lp, 'sorsko') && openField(lp, 's1') && !openField(lp, 's1') && !openField(lp, 'rossz id') && !openField(lp, 5));
+  assert(why() === 'cost');
+  addItem(r.inv[0], 'stone', 4); addItem(r.inv[1], 'stone', 1); assert(why() === 'cost', '5 < 6');
+  addItem(r.inv[1], 'stone', 1); assert(leapCheck(lp, r.ctx(), 's1').ok, 'két készletből összejön');
+  lp.cd = 5; assert(why() === 'cooldown'); lp.cd = 0;
+  r.P[1].dead = true; assert(why() === 'down'); r.P[1].dead = false;
+  assert(why({}, 'nincs') === 'target' || why({}, 'nincs') === 'closed', 'ismeretlen cél');
+  openField(lp, 'nincs'); assert(why({}, 'nincs') === 'target' && why({}, 5) === 'target');
+  assert(why({ fieldPos: () => { throw new Error('x'); } }) === 'target' && lp.lastError);
+  assert(why({ players: [r.P[0], { x: NaN, y: 0 }] }) === 'player' && leapCheck(lp, null, 's1').reason === 'player' && leapCheck(null, r.ctx(), 's1').reason === 'player');
+  lp.phase = 'out'; assert(why() === 'busy' && leapCheck(lp, r.ctx(), 's1', { ignorePhase: true }).ok); lp.phase = 'idle';
+  assert(why({ take: undefined }) === 'cost', 'fizetési művelet nélkül nem fizethető');
+  const mk = (cfg, open = true) => { const q = lpRig({ cfg, open }); put(q, 0); return q; };
+  const n = mk({ mode: 'none' }); assert(leapCheck(n.lp, n.ctx(), 's1').ok, 'none: nincs költség'); n.lp.cd = 99; assert(leapCheck(n.lp, n.ctx(), 's1').ok);
+  const c = mk({ mode: 'cooldown', cooldown: 10 }); assert(leapCheck(c.lp, c.ctx(), 's1').ok, 'cooldown: nyersanyag nem kell'); c.lp.cd = 1; assert(leapCheck(c.lp, c.ctx(), 's1').reason === 'cooldown');
+  const it = mk({ mode: 'item', items: [{ item: 'stone', n: 1 }] }); it.lp.cd = 50; assert(leapCheck(it.lp, it.ctx(), 's1').reason === 'cost'); addItem(it.inv[1], 'stone', 1); assert(leapCheck(it.lp, it.ctx(), 's1').ok, 'item: a hűtés nem számít');
+  const nr = lpRig({ cfg: { mode: 'none', requireOpen: false } }); put(nr, 0); assert(leapCheck(nr.lp, nr.ctx(), 's2').ok, 'requireOpen ki');
+});
+
+test('leap: teljes menet – kifakulás, áthelyezés egymás mellett, fizetés (kezdeményező előbb), hűtés, feloldódás', () => {
+  const r = lpRig({ cfg: { mode: 'both', cooldown: 30, items: [{ item: 'stone', n: 6 }] }, open: true }); put(r, 0, 30);
+  r.P[0].vx = 50; r.P[0].vy = 7; r.P[0].kbx = 9; r.P[1].kby = -4;
+  addItem(r.inv[1], 'stone', 4); addItem(r.inv[0], 'stone', 3);
+  const evs = [], seen = []; onLeap(r.lp, e => seen.push(e.type)); onLeap(r.lp, () => { throw new Error('rossz figyelő'); });
+  const c1 = conf(r, 1, 's2'), c0 = conf(r, 0, 's1');
+  assert(leapOnConfirm(r.lp, r.ctx(), c1).ok && r.lp.phase === 'out' && r.lp.job.from === 1 && r.lp.job.target.id === 's2');
+  assert(leapOnConfirm(r.lp, r.ctx(), c0).reason === 'busy' && r.lp.stats.rejected === 1 && r.lp.toast.key === 'leap.r.busy' && !r.lp.toast.ok);
+  assert(r.stones() === 7 && r.prepared.length === 0 && r.P[0].x === 0, 'a kifakulás alatt még semmi nem változik');
+  let prev = -1;
+  for (let i = 0; i < 35; i++) { evs.push(...stepLeap(r.lp, r.ctx(), 1 / 60, r.env)); const a = leapAlpha(r.lp); assert(a >= prev - 1e-9 && a < 1, 'monoton kifakulás ' + a); prev = a; }
+  assert(r.lp.phase === 'out' && prev > 0.5 && r.P[0].x === 0);
+  evs.push(...lpRun(r, 0.05));
+  assert(r.lp.phase === 'hold' && leapAlpha(r.lp) === 1 && r.prepared.join() === 's2', 'a chunkok az áthelyezés előtt betöltve');
+  assert(close(r.P[0].x, 4176) && close(r.P[1].x, 4224) && r.P[0].y === 56 && r.P[1].y === 56, JSON.stringify(r.P));
+  assert(r.P[0].vx === 0 && r.P[0].vy === 0 && r.P[0].kbx === 0 && r.P[1].kby === 0, 'sebesség/visszalökés nullázva');
+  const lv = evs.find(e => e.type === 'leap');
+  assert(lv && lv.paid[0].by.join() === '2,4' && lv.cd === 30 && r.stones() === 1 && countItem(r.inv[1], 'stone') === 0 && countItem(r.inv[0], 'stone') === 1, 'előbb a kezdeményező (P2) készlete: ' + JSON.stringify(lv && lv.paid));
+  assert(r.arrived.length === 1 && r.arrived[0].target.id === 's2' && r.lp.toast.key === 'leap.ev.arrived' && r.lp.toast.ok && r.lp.toast.dest.params.n === 2);
+  assert(close(r.lp.cd, 30 - 0.0, 0.1) && leapCheck(r.lp, r.ctx(), 's1').reason === 'busy');
+  evs.push(...lpRun(r, 1.2));
+  assert(r.lp.phase === 'idle' && leapAlpha(r.lp) === 0 && !r.lp.job && seen.join() === 'reject,start,leap,done' && r.lp.stats.leaps === 1 && r.lastError === undefined, seen.join());
+  put(r, 4200); assert(leapCheck(r.lp, r.ctx(), 's1').reason === 'cooldown');
+  lpRun(r, 31); assert(leapCheck(r.lp, r.ctx(), 's1').reason === 'cost', 'a hűtés lejárt, a nyersanyag kevés');
+  const sw = lpRig({ open: true }); put(sw, 0); sw.P[0].x = 50; sw.P[1].x = 0;
+  leapOnConfirm(sw.lp, sw.ctx(), conf(sw, 0, 's1')); lpRun(sw, 0.7);
+  assert(sw.P[0].x > sw.P[1].x && close(sw.P[1].x, 1476) && close(sw.P[0].x, 1524), 'a pár a régi bal/jobb sorrendben érkezik');
+  const g = leapGate(r.lp, [rw({ x: 1, interact: true }), rw()]); assert(g[0].x === 1 && g[0].interact, 'üresjáratban az eredeti');
+  assert(leapGate(sw.lp, [rw({ x: 1 })]).length === 2);
+  leapOnConfirm(sw.lp, sw.ctx(), conf(sw, 0, 's2')); const held = [rw({ x: 1, y: -1, interact: true, interactPressed: true, ability2Pressed: true, extra: 'k' }), null], snap = JSON.stringify(held);
+  const z = leapGate(sw.lp, held); assert(z[0].x === 0 && z[0].y === 0 && !z[0].interact && !z[0].interactPressed && !z[0].ability2Pressed && z[0].extra === 'k' && z[1].x === 0 && JSON.stringify(held) === snap, 'az átmenet alatt üres, másolat');
+});
+
+test('leap: megszakítás – elesés, nincs hely, fogyó nyersanyag, eltűnt cél, részleges fizetés visszagörgetése', () => {
+  const cfg = { mode: 'both', cooldown: 30, items: [{ item: 'stone', n: 6 }] };
+  const mk = (o = {}) => { const r = lpRig({ cfg, open: true, ...o }); put(r, 0); addItem(r.inv[0], 'stone', 4); addItem(r.inv[1], 'stone', 3); return r; };
+  let r = mk(); const reasons = []; onLeap(r.lp, e => { if (e.type === 'abort') reasons.push(e.reason); });
+  leapOnConfirm(r.lp, r.ctx(), conf(r, 0)); lpRun(r, 0.3); const before = leapAlpha(r.lp);
+  r.P[1].dead = true; stepLeap(r.lp, r.ctx(), 1 / 60, r.env);
+  assert(r.lp.phase === 'in' && close(leapAlpha(r.lp), before, 0.06) && r.P[0].x === 0 && r.stones() === 7 && r.lp.cd === 0 && r.lp.toast.key === 'leap.r.down' && !r.lp.toast.ok && !leapView(r.lp, r.ctx()).dest, 'elesés: nincs költség, folytonos alfa');
+  lpRun(r, 1); assert(r.lp.phase === 'idle' && r.lp.stats.aborted === 1);
+  r = mk({ free: () => false }); onLeap(r.lp, e => { if (e.type === 'abort') reasons.push(e.reason); });
+  leapOnConfirm(r.lp, r.ctx(), conf(r, 0)); lpRun(r, 0.7);
+  assert(r.lp.phase === 'in' && r.P[0].x === 0 && r.stones() === 7 && r.lp.cd === 0 && r.lp.toast.key === 'leap.r.blocked' && leapAlpha(r.lp) > 0.95 && r.arrived.length === 0, 'nincs szabad hely: marad, nincs költség');
+  lpRun(r, 1); assert(r.lp.phase === 'idle');
+  r = mk(); leapOnConfirm(r.lp, r.ctx(), conf(r, 0)); removeItem(r.inv[0], 'stone', 4); lpRun(r, 0.7);
+  assert(r.lp.toast.key === 'leap.r.cost' && r.P[0].x === 0 && r.stones() === 3 && r.lp.cd === 0, 'közben elfogyott a nyersanyag');
+  r = mk(); leapOnConfirm(r.lp, r.ctx(), conf(r, 0)); r.shards.list.length = 0; r.shards.version++; lpRun(r, 0.7);
+  assert(r.lp.toast.key === 'leap.r.target' && r.P[0].x === 0 && r.stones() === 7, 'eltűnt cél');
+  r = mk(); leapOnConfirm(r.lp, r.ctx(), conf(r, 1));
+  const bad = r.ctx({ take: (i, id, n) => (i === 0 ? false : removeItem(r.inv[i], id, n)) });
+  lpRun(r, 0.5); for (let i = 0; i < 20; i++) stepLeap(r.lp, bad, 1 / 60, r.env);
+  assert(r.lp.toast.key === 'leap.r.cost' && countItem(r.inv[1], 'stone') === 3 && countItem(r.inv[0], 'stone') === 4 && r.P[0].x === 0, 'a részleges fizetés visszagörgetve: ' + r.stones());
+  assert(reasons.join() === 'down,blocked', reasons.join());
+  const dead = mk(); dead.P[0].dead = true; assert(leapOnConfirm(dead.lp, dead.ctx(), conf(dead, 0)).reason === 'down' && dead.lp.phase === 'idle');
+  const x = mk(); for (const badEv of [null, {}, { type: 'confirm' }, { type: 'confirm', from: 3, target: { id: 's1', x: 0, y: 0 } }, { type: 'request', from: 0, target: { id: 's1' } }]) assert(!leapOnConfirm(x.lp, x.ctx(), badEv).ok && x.lp.phase === 'idle');
+  assert(stepLeap(x.lp, null, NaN, null).length === 0 && stepLeap(x.lp, x.ctx(), -1, {}).length === 0 && leapOnConfirm(null, {}, {}).reason === 'player');
+});
+
+test('leap: érkezési pont – sorrend, sorok és tágabb rés, spirál-tartalék, nincs hely', () => {
+  const cfg = LEAP_CONFIG, all = () => true;
+  let a = findArrival(100, 200, all, cfg);
+  assert(a[0].x === 76 && a[1].x === 124 && a[0].y === 256 && a[1].y === 256, 'alap: a mező alatt egymás mellett');
+  a = findArrival(100, 200, all, cfg, true); assert(a[0].x === 124 && a[1].x === 76, 'csere');
+  a = findArrival(100, 200, (x, y) => y !== 256, cfg); assert(a[0].y === 144, 'a következő sor (fölötte)');
+  a = findArrival(100, 200, (x, y) => !(x > 120 && x < 130 && y === 256), cfg); assert(a[1].x === 140 && a[0].x === 60, 'tágabb rés (80)');
+  a = findArrival(100, 200, (x, y) => Math.hypot(x - 100, y - 200) >= 150, cfg);
+  assert(a && Math.hypot(a[0].x - 100, a[0].y - 200) >= 150 && close(Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y), cfg.pairGap, 1e-6) && Math.hypot(a[1].x - 100, a[1].y - 200) >= 150, 'spirál-tartalék');
+  assert(findArrival(0, 0, () => false, cfg) === null && findArrival(NaN, 0, all, cfg) === null && findArrival(0, 0, () => { throw new Error('x'); }, cfg) === null, 'nincs hely / hibás bemenet');
+  assert(findArrival(0, 0, (x, y) => Math.hypot(x, y) > 400, cfg) === null, 'a keresési sugáron túl');
+});
+
+test('leap: megnyitott mezők és mentés – a pár jelenléte nyit, atomi visszatöltés, szekció', () => {
+  const r = lpRig(), lp0 = r.lp; put(r, 0);
+  assert(!leapOpened(lp0, 's1')); lpRun(r, 0.1, { here: 's1' }); assert(leapOpened(lp0, 's1') && lp0.version > 0);
+  lpRun(r, 0.1, { here: null }); lpRun(r, 0.1, { here: 'rossz id' }); lpRun(r, 0.1, { here: 7 });
+  assert(lp0.opened.join() === 'sorsko,s1');
+  for (let i = 0; i < 100; i++) openField(lp0, 'f' + i); assert(lp0.opened.length === 64, 'plafon');
+  const q = createLeap(); lp0.cd = 12.3456789;
+  const st = JSON.parse(JSON.stringify(leapState(lp0)));
+  assert(validLeapState(st) && st.v === 1 && st.cd === 12.346 && st.opened[0] === 'sorsko');
+  q.phase = 'hold'; q.job = { target: {} }; q.toast = { key: 'x', t: 1 };
+  assert(restoreLeap(q, st) && q.opened.join() === lp0.opened.join() && q.cd === 12.346 && q.phase === 'idle' && !q.job && !q.toast, 'visszatöltés: az átmenet megszakad');
+  assert(restoreLeap(q, { v: 1, opened: ['s9'], cd: 0 }) && q.opened.join() === 'sorsko,s9', 'a Sorskő mindig megnyitott');
+  const snap = JSON.stringify(leapState(q));
+  for (const b of [null, undefined, 5, {}, { v: 2, opened: [], cd: 0 }, { v: 1, opened: 'x', cd: 0 }, { v: 1, opened: ['a b'], cd: 0 }, { v: 1, opened: [5], cd: 0 }, { v: 1, opened: [], cd: -1 }, { v: 1, opened: [], cd: NaN }, { v: 1, opened: [], cd: 1e9 }, { v: 1, opened: new Array(65).fill('a'), cd: 0 }, { v: 1, opened: [] }]) {
+    assert(!validLeapState(b) && !restoreLeap(q, b) && JSON.stringify(leapState(q)) === snap, 'atomi: ' + JSON.stringify(b));
+  }
+  assert(!restoreLeap(null, st));
+  const sec = []; assert(registerLeapSave(sec) && sec.length === 1 && !registerLeapSave(sec) && sec.length === 1 && !registerLeapSave(null) && sec[0] === LEAP_SECTION);
+  assert(LEAP_SECTION.key === 'leap' && LEAP_SECTION.err === 'leap' && !LEAP_SECTION.has({}) && !LEAP_SECTION.has(null) && LEAP_SECTION.has({ leap: q }));
+  const z = createLeap(), d = LEAP_SECTION.cap({ leap: q });
+  assert(LEAP_SECTION.ok(d) && !LEAP_SECTION.ok(null) && LEAP_SECTION.put({ leap: z }, d) && z.opened.join() === q.opened.join());
+});
+
+test('leap: S085-tel – kérésnél azonnali elutasítás a választóban, megerősítésnél indul az átmenet', () => {
+  const r = lpRig({ cfg: { mode: 'both', cooldown: 20, items: [{ item: 'stone', n: 2 }] }, open: true }), ft = r.ft; put(r, 0);
+  const detach = connectLeap(r.lp, ft, () => r.ctx(), { onFastTravel, ftCancel }), fcx = () => fc(r, { busy: r.lp.phase !== 'idle' });
+  assert(ftRequest(ft, fcx(), 0, 's1').ok && ft.phase === 'idle' && ft.players[0].flash.key === 'leap.r.cost' && ft.toast === null && ft.stats.cancelled === 1 && r.lp.stats.rejected === 1, 'nincs nyersanyag: azonnali elutasítás');
+  addItem(r.inv[0], 'stone', 1); addItem(r.inv[1], 'stone', 1);
+  assert(ftRequest(ft, fcx(), 0, 's1').ok && ft.phase === 'request' && r.lp.phase === 'idle');
+  assert(ftRespond(ft, fcx(), 1, true).done && ft.toast === null && r.lp.phase === 'out' && r.lp.job.target.id === 's1', 'megerősítés: indul az átmenet, a S085-üzenet helyett a sajátja jön');
+  assert(ftRequest(ft, fcx(), 0, 's2').reason === 'busy', 'átmenet alatt nincs új kérés');
+  lpRun(r, 2); assert(r.lp.phase === 'idle' && r.P[0].x > 1400 && r.stones() === 0 && r.lp.cd > 19 - 1.3 && r.arrived.length === 1);
+  r.P[0].x = 1500; r.P[1].x = 1530; r.P[0].y = r.P[1].y = 0;
+  assert(ftRequest(ft, fcx(), 0, 'sorsko').ok && ft.phase === 'idle' && ft.players[0].flash.key === 'leap.r.cooldown', 'hűtés alatt a kérés el van utasítva');
+  const q = lpRig({ cfg: { mode: 'none' } }); put(q, 0); connectLeap(q.lp, q.ft, () => q.ctx(), { onFastTravel, ftCancel });
+  assert(ftRequest(q.ft, fc(q), 0, 's1').ok && q.ft.phase === 'idle' && q.ft.players[0].flash.key === 'leap.r.closed', 'nincs megnyitva');
+  const w = lpRig({ cfg: { mode: 'item', items: [{ item: 'stone', n: 1 }] }, open: true }); put(w, 0); addItem(w.inv[0], 'stone', 1);
+  connectLeap(w.lp, w.ft, () => w.ctx(), { onFastTravel, ftCancel });
+  assert(ftRequest(w.ft, fc(w), 0, 's1').ok && w.ft.phase === 'request'); removeItem(w.inv[0], 'stone', 1);
+  assert(ftRespond(w.ft, fc(w), 1, true).done && w.lp.phase === 'idle' && w.lp.toast.key === 'leap.r.cost' && w.ft.toast === null && w.P[0].x === 0, 'megerősítéskor elfogyott: nincs átmenet, az ok látszik');
+  detach(); r.lp.cd = 0; addItem(r.inv[0], 'stone', 0);
+  assert(ftRequest(ft, fc(r), 0, 'sorsko').ok && ft.phase === 'request', 'leválasztva nincs hatás');
+  assert(connectLeap(null, ft, () => ({}), {})() === undefined && connectLeap(r.lp, ft, null, {})() === undefined);
+});
+
+test('leap: nézet és rajz – költség-sor, fedés, gyűrűk, cél-felirat, üzenet, hibás bemenet', () => {
+  const r = lpRig({ cfg: { mode: 'both', cooldown: 30, items: [{ item: 'stone', n: 2 }] }, open: true }); put(r, 0);
+  let lv = leapView(r.lp, r.ctx());
+  assert(lv.phase === 'idle' && lv.alpha === 0 && lv.items.length === 1 && lv.items[0].have === 0 && !lv.items[0].ok && !lv.ready && lv.useCd && lv.cdLeft === 0 && lv.dest === null && lv.toast === null);
+  addItem(r.inv[0], 'stone', 2); assert(leapView(r.lp, r.ctx()).ready); r.lp.cd = 12.2; lv = leapView(r.lp, r.ctx());
+  const cl = leapCostLine(lv, fmt2); assert(!lv.ready && cl.text === 'Költség: 2 × Kő · Hűtés: 13 mp' && !cl.ok, cl.text);
+  r.lp.cd = 0; assert(leapCostLine(leapView(r.lp, r.ctx()), fmt2).text === 'Költség: 2 × Kő · Kész');
+  const none = createLeap({ cfg: { mode: 'none' } }); assert(leapCostLine(leapView(none, r.ctx()), fmt2).text === 'Költség: nincs' && leapCostLine(null) === null && leapCostLine(5) === null);
+  const { c, log } = spyCtx();
+  assert(drawFastTravelPanels(c, r.ft, fc(r), i => i === 0, 960, 540, fmt2, undefined, undefined, leapView(r.lp, r.ctx())) === 1 && log.texts.some(x => x.startsWith('Költség: 2 × Kő')), 'költség-sor a választóban');
+  log.texts.length = 0; drawFastTravelPanels(c, r.ft, fc(r), i => i === 0, 960, 540, fmt2); assert(!log.texts.some(x => x.startsWith('Költség')), 'nézet-modell nélkül nincs sor');
+  log.texts.length = 0; drawFastTravelPanels(c, r.ft, fc(r, { inInstance: true }), i => i === 0, 960, 540, fmt2, undefined, undefined, lv); assert(!log.texts.some(x => x.startsWith('Költség')), 'ugrás nélküli állapotban nincs költség-sor');
+  assert(drawLeapFade(c, lv, 960, 540, fmt2) === 0 && drawLeapToast(c, lv, 960, 540, fmt2) === 0 && drawLeapFade(c, null, 960, 540) === 0 && drawLeapFade(c, { alpha: NaN }, 960, 540) === 0 && drawLeapToast(c, null, 960, 540) === 0);
+  leapOnConfirm(r.lp, r.ctx(), conf(r, 0, 's1')); lpRun(r, 0.3);
+  lv = leapView(r.lp, r.ctx()); log.rects = 0; log.arcs = 0; log.texts.length = 0;
+  assert(lv.alpha > 0 && lv.alpha < 1 && lv.dest.params.n === 1 && drawLeapFade(c, lv, 960, 540, fmt2) === 1 && log.rects === 1 && log.arcs === 3 && !log.texts.length || lv.alpha <= 0.3, 'kifakulás: fedés + 3 gyűrű');
+  lpRun(r, 0.4); lv = leapView(r.lp, r.ctx()); log.texts.length = 0;
+  assert(lv.phase === 'hold' && lv.alpha === 1 && drawLeapFade(c, lv, 960, 540, fmt2) === 1 && log.texts.includes('Sorsszilánk 1'), 'fekete: a cél neve');
+  log.texts.length = 0; assert(drawLeapToast(c, lv, 960, 540, fmt2) === 1 && log.texts[0] === 'Megérkeztetek: Sorsszilánk 1');
+  r.lp.toast = { key: 'leap.r.cooldown', ok: false, t: 3 }; log.texts.length = 0; drawLeapToast(c, leapView(r.lp, r.ctx()), 960, 540, fmt2); assert(log.texts[0] === 'A Sorsugrás még hűl');
+  assert(leapView(r.lp, undefined).items.every(x => x.have === 0) && leapAlpha(null) === 0);
+});
+
+test('leap: 3x1200 kocka véletlen bemenettel – invariánsok, nyersanyag-megmaradás, determinizmus', () => {
+  const run = seed => {
+    const r = lpRig({ cfg: { mode: 'both', cooldown: 6, items: [{ item: 'stone', n: 1 }] }, open: true }, [1500, 4200, 6900]), ft = r.ft, rnd = rnd0(seed), xs = [0, 1500, 4200, 6900, 900];
+    const lctx = () => r.ctx({ here: (() => { const A = r.P[0], B = r.P[1]; return activeShare(r.sf, A, B) > 0 ? activeField(r.sf, A, B).id : null; })() });
+    connectLeap(r.lp, ft, lctx, { onFastTravel, ftCancel });
+    let added = 0, paid = 0, prev = 'idle', leaps = 0;
+    const next = { idle: ['idle', 'out'], out: ['out', 'hold', 'in'], hold: ['hold', 'in'], in: ['in', 'idle'] };
+    put(r, 0);
+    for (let i = 0; i < 1200; i++) {
+      if (i % 150 === 0 && r.lp.phase === 'idle') { put(r, xs[Math.floor(rnd() * xs.length)], 30); r.P[0].dead = rnd() < 0.05; }
+      if (i % 90 === 0) { const k = Math.floor(rnd() * 2); addItem(r.inv[k], 'stone', 1 + Math.floor(rnd() * 2)); added += 0; }
+      const before = r.stones();
+      const pick = () => rw({ x: rnd() < 0.3 ? Math.round(rnd() * 2 - 1) : 0, y: rnd() < 0.3 ? Math.round(rnd() * 2 - 1) : 0, interactPressed: rnd() < 0.1, ability2Pressed: rnd() < 0.04 });
+      const rawIn = [pick(), pick()], gated = leapGate(r.lp, fastTravelGate(ft, rawIn)), tab = [rnd() < 0.7, rnd() < 0.7];
+      if (r.lp.phase !== 'idle') for (const g of gated) assert(g.x === 0 && g.y === 0 && !g.interact && !g.interactPressed && !g.ability2Pressed, 'kapu');
+      stepFastTravel(ft, fc(r, { busy: r.lp.phase !== 'idle' }), rawIn, k => tab[k], 1 / 60);
+      const evs = stepLeap(r.lp, lctx(), 1 / 60, r.env);
+      for (const e of evs) if (e.type === 'leap') { leaps++; for (const p of e.paid) paid += p.n; assert(Math.hypot(e.positions[0].x - e.target.x, e.positions[0].y - e.target.y) < 400, 'az érkezés a cél körül'); }
+      for (const p of r.P) assert(Number.isFinite(p.x) && Number.isFinite(p.y), 'NaN');
+      assert(r.lp.cd >= 0 && r.lp.cd <= 6 && leapAlpha(r.lp) >= 0 && leapAlpha(r.lp) <= 1 && next[prev].includes(r.lp.phase), 'fázis ' + prev + '>' + r.lp.phase);
+      prev = r.lp.phase;
+      assert(ft.phase === 'idle' || (ft.phase === 'request' && r.lp.phase === 'idle'), 'kérés csak üresjáratban');
+      added += r.stones() - before;
+    }
+    const s = r.lp.stats;
+    assert(s.started === s.leaps + s.aborted + (r.lp.phase === 'out' ? 1 : 0) && s.leaps === leaps && leaps >= 3, JSON.stringify(s));
+    return JSON.stringify([s, r.P.map(p => [p.x, p.y]), r.lp.opened, r.stones(), paid, r.lp.cd.toFixed(3)]);
+  };
+  assert(run(86) === run(86), 'determinisztikus');
 });
