@@ -62,6 +62,8 @@ import { sanitizeField, fieldValue, fieldShare } from './game-field.js';
 import { SHARD_TEXTS, createShardSystem, shardColliders, shardPreviews, stepShardInput, registerShardSave } from './game-shard.js'; // S082
 import { visibleShards, drawShard, drawShardPreview } from './render-shard.js'; // S082
 import { SHARDFIELD_TEXTS, createShardFields, syncShardFields, activeField, activeShare, shardFieldL, spawnSafeZones, stepShardFields, reconcileCheckpoint, shardStationTags, shardProvider, registerCheckpointSave } from './game-shardfield.js'; // S083: szilánk-mező
+import { FASTTRAVEL_TEXTS, createFastTravel, fastTravelGate, stepFastTravel } from './game-fasttravel.js'; // S085: Sorsugrás (kezdeményezés + megerősítés; az érkezés S086)
+import { drawFastTravelPanels, drawFastTravelBanner } from './render-fasttravel.js'; // S085
 import { SORSKO_CONFIG, createSorsko, stepSorsko, sorskoCollider, ringStrength, ringAlpha } from './game-sorsko.js';
 import { createSorskoSprites, visibleSorsko, drawSorsko, drawSorskoRing } from './render-sorsko.js';
 import { createMenus, stepMenus, missingViewChunks, menuOpen } from './game-hud.js';
@@ -107,6 +109,7 @@ registerTexts(STATUS_TEXTS, '');              // S072: status.<id>
 registerTexts(REVIVE_TEXTS, '');
 registerTexts(COMBATHUD_TEXTS, '');           // S074: hud.mana, hud.focus              // S070: revive.hold, revive.wipe
 registerTexts(OBSTACLE_TEXTS, '');            // S060: obstacle.<id>, obstacle.tag.<TAG>, act.clear
+registerTexts(FASTTRAVEL_TEXTS, 'ft.');       // S085: Sorsugrás szövegei (ft.*)
 for (const l of ['hu', 'en']) for (const k of Object.keys(OBSTACLE_TEXTS[l])) if (k.startsWith('act.')) INTERACT_TEXT[l][k] = OBSTACLE_TEXTS[l][k]; // S060: a prompt az ideiglenes INTERACT_TEXT-ből olvas
 for (const l of ['hu', 'en']) for (const k of Object.keys(STATION_TEXTS[l])) if (k.startsWith('act.')) INTERACT_TEXT[l][k] = STATION_TEXTS[l][k];
 for (const l of ['hu', 'en']) for (const k of Object.keys(NODE_TEXTS[l])) if (k.startsWith('act.')) INTERACT_TEXT[l][k] = NODE_TEXTS[l][k]; // a prompt még az ideiglenes INTERACT_TEXT-ből olvas
@@ -285,6 +288,9 @@ const menuUi = createMenuUi({ actions: {
   import: () => bg(runSaveAction(saveCtl, 'import')),
   log: () => { saveActLog(actlog); copyText(exportActLogText(actlog, (k, p) => t('actlog.' + k, p))); },
 } });
+const fastTravel = createFastTravel(); // S085: Sorsugrás: a térkép fülön cél-választó, a társ megerősít; az érkezés/költség S086
+const ftCtx = () => ({ sf: shardFields, players, inInstance: !!instanceWhere(ins), busy: trade.phase !== 'idle' });
+const ftMapTab = i => menuTabActive(menuUi, menus, i) === 'map';
 const anims = [createAnim(), createAnim()]; // S064: játékosonként irány + séta-képkocka
 const paperdoll = sharedPaperdoll(); // S064: a karakterválasztó előnézetével közös cache
 const healths = createPlayerHealths(players); // S066: játékosonként Health; p.hp/p.hpMax/p.dead a HUD-nak
@@ -322,7 +328,7 @@ const shardEnv = () => ({
 const facingsOf = () => [interact.players[0] && interact.players[0].facing, interact.players[1] && interact.players[1].facing];
 const shardCtx = () => ({ ui: invUi, menus: maskMenus(menuUi, tradeMenus(tradeUi, trade, invMenus(craftUi, menus))), inventories, players, facings: facingsOf(), env: shardEnv() });
 const arriveFree = (x, y) => !collides({ x, y, w: 24, h: 24 }, walls) && !solidTile(Math.floor(x / 32), Math.floor(y / 32));
-const game = { shards, shardFields, ins, chud, revival, lash, es, loot, combat, spawner, healths, anims, paperdoll, select, obstacles, abilities, menuUi, prog, actlog, skills, craftUi, tradeUi, trade, stations, time: 0, ticks: 0, fps: 0, players, inventories, wallets, ground, camera, split, tether, walls, world, objects, interact, warp, clock, field, sorsko, menus, invUi, nodes };
+const game = { fastTravel, shards, shardFields, ins, chud, revival, lash, es, loot, combat, spawner, healths, anims, paperdoll, select, obstacles, abilities, menuUi, prog, actlog, skills, craftUi, tradeUi, trade, stations, time: 0, ticks: 0, fps: 0, players, inventories, wallets, ground, camera, split, tether, walls, world, objects, interact, warp, clock, field, sorsko, menus, invUi, nodes };
 const drawList = [];                           // y-sort lista: játékosok + látható házak
 
 function update(dt) {
@@ -340,7 +346,8 @@ function update(dt) {
   updateStream(world, instanceStreamPoints(ins, streamPoints(warp, game.players))); // a zsebben/instance-ben lévő játékos helyett a kinti kilépési pont
   syncObjects(objects, world);
   refreshWalls(); // a betöltött chunkok/objektumok változtak -> falak újraépítése (ugyanabban a tömbben)
-  const raw = [input.get(0), input.get(1)];
+  const rawIn = [input.get(0), input.get(1)];
+  const raw = fastTravelGate(fastTravel, rawIn); // S085: Sorsugrás-kérés alatt (és a gombok elengedéséig) az interakció/2. képesség üres a láncnak; a stepFastTravel a nyers bemenetet kapja
   const mroute = routeMenuInputs(menuUi, tradeUi, craftUi, trade, menus, raw); // S049: a trade fül utáni két fül (térkép, beállítások) és a zárás; az extra fülön a lánc üres bemenetet kap
   const route = applyMenuClose(menuUi, routeCraftInputs(craftUi, menus, routeTradeInputs(tradeUi, trade, craftUi, menus, mroute.raws))); // S042: menü-fül körforgás (inventory -> craft -> zár); a craft fülön az inventory-rendszerek üres bemenetet kapnak
   const inputs0 = stepMenus(menus, route.menu);
@@ -354,6 +361,7 @@ function update(dt) {
   stepTradeUi(tradeUi, trade, tradeCtx, menus, raw, dt); // S044: trade UI (kérés, két kurzor, elfogad/megerősít); a stepTrade ELŐTT
   stepTrade(trade, tradeCtx, dt); // S044: távolság-ellenőrzés, kérés-időtúllépés, elfogyó tárgy levágása
   stepMenuUi(menuUi, menus, raw, dt); // S049: beállítások-fül (kurzor, akciók); a NYERS bemenettel
+  stepFastTravel(fastTravel, ftCtx(), rawIn, ftMapTab, dt); // S085: cél-választó a térkép fülön, kérés/megerősítés/lejárat
   stepCraftUi(craftUi, menus, raw, game.inventories, dt); // S042: craft fül (a stepMenus UTÁN, a teher-szinkron ELŐTT; a NYERS bemenettel)
   stepGround(ground, game.players, game.inventories, dt, walls); // S039: dobás-mozgás, mágnes-felvétel, összevonás, eltűnés (a teher-szinkron ELŐTT)
   syncEncumbrance(game.players, game.inventories); applyStatusSpeed(statuses, game.players); // S072: a státusz-lassítás a teher UTÁN szorzódik (a teher kockánként újraírja a p.speedMul-t)
@@ -580,6 +588,8 @@ function render() {
   drawTradeTabs(ctx, tradeUi, trade, tradeCtx, menus, game.players, VIRTUAL_W, VIRTUAL_H); // S044: trade fül (a menü-sarokban)
   drawTradeOverlay(ctx, tradeUi, trade, tradeCtx, VIRTUAL_W, VIRTUAL_H); // S044: kérés-sáv, a két trade-panel, üzenet // S042: craft-panel (a craft fülön)
   drawMenuPanels(ctx, menuUi, menus, game.players, VIRTUAL_W, VIRTUAL_H); // S049: térkép- és beállítások-fül
+  drawFastTravelPanels(ctx, fastTravel, ftCtx(), ftMapTab, VIRTUAL_W, VIRTUAL_H); // S085: a térkép fül alsó része = Sorsugrás cél-választó
+  drawFastTravelBanner(ctx, fastTravel, VIRTUAL_W, VIRTUAL_H); // S085: kérés-sáv a társnak / üzenet
   if (tc.hud) drawTetherHud(ctx, 8, 28);
   if (saveCtl.toast) drawSaveToast(ctx, saveCtl.toast);
   if (wipeToast > 0) { // S070: visszatérés-üzenet
@@ -619,4 +629,4 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-window.__game = { shards, shardFields, ins, mm, toEntrance, chud, lash, statuses, status: (i, id, secs, stacks) => applyStatus(statuses, i, id, { secs, stacks }), revival, kill: i => killHealth(healths[i]), es, loot, combat, spawner, wizard, ranger, healer, foe: (type, dx = 200, dy = 0) => spawnEnemy(es, type, players[0].x + dx, players[0].y + dy), healths, dmg: (i, n, type) => applyDamage(healths[i], { amount: n, type }), anims, paperdoll, select, obstacles, abilities, menuUi, prog, actlog, skills, craftUi, tradeUi, trade, stations, craft: (i, id, n = 1) => craft(inventories[i], getRecipe(recipes, id), craftCtx(i), n), game, split, splitRend, input, screen, tether, tc, vis, world, atlas, chunkRend, objects, objSprites, interact, warp, clock, dn, field, sorsko, menus, saveCtl, invUi, inventories, wallets, nodes, ground, drop: (i, id, n = 1) => dropItem(ground, id, n, players[i].x + 48, players[i].y, { toss: true }), give: (i, id, n = 1) => addItem(inventories[i], id, n), pay: (i, n = 1) => deposit(wallets[i], n) }; // give: fejlesztői segéd (a node-ok S037-ben bekötve; a földre dobott tárgy felvétele az S039-ben jön)
+window.__game = { fastTravel, shards, shardFields, ins, mm, toEntrance, chud, lash, statuses, status: (i, id, secs, stacks) => applyStatus(statuses, i, id, { secs, stacks }), revival, kill: i => killHealth(healths[i]), es, loot, combat, spawner, wizard, ranger, healer, foe: (type, dx = 200, dy = 0) => spawnEnemy(es, type, players[0].x + dx, players[0].y + dy), healths, dmg: (i, n, type) => applyDamage(healths[i], { amount: n, type }), anims, paperdoll, select, obstacles, abilities, menuUi, prog, actlog, skills, craftUi, tradeUi, trade, stations, craft: (i, id, n = 1) => craft(inventories[i], getRecipe(recipes, id), craftCtx(i), n), game, split, splitRend, input, screen, tether, tc, vis, world, atlas, chunkRend, objects, objSprites, interact, warp, clock, dn, field, sorsko, menus, saveCtl, invUi, inventories, wallets, nodes, ground, drop: (i, id, n = 1) => dropItem(ground, id, n, players[i].x + 48, players[i].y, { toss: true }), give: (i, id, n = 1) => addItem(inventories[i], id, n), pay: (i, n = 1) => deposit(wallets[i], n) }; // give: fejlesztői segéd (a node-ok S037-ben bekötve; a földre dobott tárgy felvétele az S039-ben jön)
