@@ -92,6 +92,8 @@ import { attachRanger, stepRanger, createHiddens, createAnchors } from './game-r
 import { attachHealer, stepHealer, wardOf } from './game-healer.js';
 import { HAZARD_TEXTS, createHazards, stepHazards, relieveHazards, clearHazards } from './game-hazard.js'; // S088: környezeti veszélyek (hideg, sötét, méreg, hőség)
 import { drawHazardZones, drawHazardMeters } from './render-hazard.js';
+import { WEATHER_TEXTS, createWeather, stepWeather, setWeather, weatherView, weatherAmbient, weatherRelief, applyWeatherSpeed, registerWeatherSave } from './game-weather.js'; // S089: időjárás (régiónként)
+import { drawWeather, weatherLabelKeys, drawWeatherLabel } from './render-weather.js';
 import { SAVE_TEXTS, SECTIONS, createSaveController, bindSaveKeys, stepSaveToast, runSaveAction } from './game-save.js';
 
 initDebug();
@@ -117,6 +119,7 @@ registerTexts(OBSTACLE_TEXTS, '');            // S060: obstacle.<id>, obstacle.t
 registerTexts(FASTTRAVEL_TEXTS, 'ft.');       // S085: Sorsugrás szövegei (ft.*)
 registerTexts(LEAP_TEXTS, '');                // S086: leap.*, save.err.leap
 registerTexts(HAZARD_TEXTS, '');              // S088: hazard.*
+registerTexts(WEATHER_TEXTS, '');             // S089: weather.*, save.err.weather
 registerTexts(UPGRADE_TEXTS, '');             // S087: upg.*, act.upgrade, save.err.upgrades
 for (const l of ['hu', 'en']) for (const k of Object.keys(OBSTACLE_TEXTS[l])) if (k.startsWith('act.')) INTERACT_TEXT[l][k] = OBSTACLE_TEXTS[l][k]; // S060: a prompt az ideiglenes INTERACT_TEXT-ből olvas
 for (const l of ['hu', 'en']) for (const k of Object.keys(UPGRADE_TEXTS[l])) if (k.startsWith('act.')) INTERACT_TEXT[l][k] = UPGRADE_TEXTS[l][k]; // S087
@@ -233,6 +236,11 @@ registerShardSave(SECTIONS);                  // a 'shd' szekció a 'cp' ELŐTT
 registerCheckpointSave(SECTIONS);
 registerLeapSave(SECTIONS);                   // S086: a megnyitott mezők + a Sorsugrás hűtése ('leap' szekció)
 registerUpgradesSave(SECTIONS);               // S087: a fejlesztés-szintek ('upg' szekció)
+const weather = createWeather({ seed: WORLD_SEED }); // S089: régiónkénti időjárás a játékidő szerint ('wx' szekció)
+registerWeatherSave(SECTIONS);
+// S089: a játékos-pont időjárás-régiója: beltér (instance, warp-zseb) = null, különben a makró-régió id-je (régión kívül 'wild')
+const weatherRegion = (x, y) => (instanceWhere(ins) || pocketOf(warp, x, y) ? null : ((regionAt(mm, Math.floor(x / 32), Math.floor(y / 32)) || {}).id || 'wild'));
+const wxViews = [weatherView(weather, null, 0), weatherView(weather, null, 0)];
 shardFields = createShardFields(shards, { id: 'sorsko', field, x: spot.x, y: spot.y }); // S083
 addProvider(interact, shardProvider(shardFields));
 const leap = createLeap({ home: 'sorsko' });   // S086: Sorsugrás-állapot (átmenet, hűtés, megnyitott mezők); a konfig: leap.cfg (mode none|cooldown|item|both)
@@ -305,7 +313,7 @@ function afterInstance() { // S076: a pár átkerült az instance-be / vissza: a
   combat.attacks.length = 0; combat.shots.length = 0;
   afterLoad();
 }
-const saveCtl = createSaveController({ players, clock, sorsko, seed: WORLD_SEED, inventories, wallets, skills, prog, nodes, stations, instances: ins, shards, leap, upgrades }, {
+const saveCtl = createSaveController({ players, clock, sorsko, seed: WORLD_SEED, inventories, wallets, skills, prog, nodes, stations, instances: ins, shards, leap, upgrades, weather }, {
   copy: copyText, ask: key => (typeof window !== 'undefined' && window.prompt ? window.prompt(t(key)) : null), onLoaded: afterLoad,
 });
 bindSaveKeys(saveCtl);
@@ -389,6 +397,8 @@ function update(dt) {
   stepWarp(warp, dt);
   stepInstance(ins, dt); // S076
   stepClock(clock, dt);
+  stepWeather(weather, clock.t); // S089: a régiók időjárása + a két játékos nézete (mozgás, veszély, rajz)
+  for (let i = 0; i < 2; i++) wxViews[i] = weatherView(weather, weatherRegion(game.players[i].x, game.players[i].y), clock.t);
   stepSorsko(sorsko, dt);
   stepDayNight(dn, (warpWhere(warp, game.players) || instanceWhere(ins)) ? 1 : 0, dt);
   updateStream(world, instanceStreamPoints(ins, streamPoints(warp, game.players))); // a zsebben/instance-ben lévő játékos helyett a kinti kilépési pont
@@ -414,7 +424,7 @@ function update(dt) {
   stepLeap(leap, leapCtx(), dt, leapEnv); // S086: hűtés, megnyitott mezők, átmenet (elsötétülés -> áthelyezés -> feloldódás)
   stepCraftUi(craftUi, menus, raw, game.inventories, dt); // S042: craft fül (a stepMenus UTÁN, a teher-szinkron ELŐTT; a NYERS bemenettel)
   stepGround(ground, game.players, game.inventories, dt, walls); // S039: dobás-mozgás, mágnes-felvétel, összevonás, eltűnés (a teher-szinkron ELŐTT)
-  syncEncumbrance(game.players, game.inventories); applyStatusSpeed(statuses, game.players); // S072: a státusz-lassítás a teher UTÁN szorzódik (a teher kockánként újraírja a p.speedMul-t)
+  syncEncumbrance(game.players, game.inventories); applyStatusSpeed(statuses, game.players); applyWeatherSpeed(game.players, wxViews); // S089: az időjárás-lassítás a státusz UTÁN; S072: a státusz-lassítás a teher UTÁN szorzódik (a teher kockánként újraírja a p.speedMul-t)
   // a teher (p.load a k-hookba, p.speedMul a saját sebességbe) a póráz-lépés előtt
   stepTetherSystem(tether, game.players, inputs, dt);
   stepInteraction(interact, game.players, inputs, dt); // a mozgás után: a zóna a végleges pozícióhoz igazodik
@@ -428,7 +438,7 @@ function update(dt) {
   stepEnemies(es, game.players, dt, { walls, solidTile, healths, hurt }); // S069: AI -> a támadás a combat.hurt-ön át (i-frame, visszalökés)
   stepLash(lash, { players: game.players, enemySys: es, tether, combat }, dt); // S073: póráz-lendítés (a stepTetherSystem UTÁN: p.vx/vy a tényleges sebesség; a stepCombat ELŐTT: a visszalökést ez a kocka lépi)
   stepCombat(combat, { players: game.players, healths, enemySys: es, walls }, dt); // S068: hitbox/lövedék/visszalökés (a stepEnemies UTÁN)
-  stepHazards(hazards, game.players, dt, { inventories: game.inventories, tagsOf, lit: (x, y) => lightAt(wizard, x, y), guard: i => (wardOf(healer, i) ? 0.5 : 0) }); // S088: kitettség -> státusz/sebzés (a stepStatuses ELŐTT); védelem: tárgy-tag, faj-tag, varázsló fénye, gyógyító oltalma (felez)
+  stepHazards(hazards, game.players, dt, { inventories: game.inventories, tagsOf, lit: (x, y) => lightAt(wizard, x, y), guard: i => (wardOf(healer, i) ? 0.5 : 0), ambient: (x, y, i) => weatherAmbient(wxViews[i], clockInfo(clock).phase), shelter: (x, y, kind) => weatherRelief(weatherView(weather, weatherRegion(x, y), clock.t), kind) }); // S089: hó/vihar hideg, köd/vihar sötét; eső/hó a hőség ellen // S088: kitettség -> státusz/sebzés (a stepStatuses ELŐTT); védelem: tárgy-tag, faj-tag, varázsló fénye, gyógyító oltalma (felez)
   stepStatuses(statuses, dt); syncStatusesToPlayers(statuses, game.players); // S072: időzítők, DoT (a Health-en át), p.statuses/p.statusFx; a stepRevive ELŐTT: a DoT-halált még ebben a kockában észleli
   stepRevive(revival, { players: game.players, healths, wallets, inputs: inputs0, speed: j => (game.players[j].class === 'healer' ? 2 : 1) }, dt); // S070: elesés-észlelés, élesztés, visszatérés (a Health-szinkron ELŐTT)
   if (wipeToast > 0) wipeToast -= dt;
@@ -584,7 +594,7 @@ function toEntrance(i = 0) {
   return true;
 }
 
-function renderView(ctx, o, vw, vh, ci, previews) {
+function renderView(ctx, o, vw, vh, ci, previews, vi) {
   if (instanceWhere(ins)) drawInstance(ctx, o, vw, vh); // S076
   else { drawChunks(ctx, chunkRend, world, o.x, o.y, vw, vh); drawEntrances(ctx, o, vw, vh); }
   drawPockets(ctx, warp, o.x, o.y, vw, vh);
@@ -607,6 +617,7 @@ function renderView(ctx, o, vw, vh, ci, previews) {
   drawRevive(ctx, o, vw, vh); // S070
   drawDarknessVignette(ctx, statuses, game.players, o.x, o.y, vw, vh); // S072: sötétség-státusz: a játékos körül szűkül a látótáv
   drawDayNight(ctx, dn, ci.minuteOfDay, vw, vh);
+  drawWeather(ctx, wxViews[vi], o.x, o.y, vw, vh, game.time); // S089: eső/hó/köd/villám a nézet játékosának régiójából (a színezés fölött)
   drawHazardMeters(ctx, hazards, game.players, o.x, o.y, vw, vh); // S088: kitettség-sávok (a színezés fölött)
   // a promptok a színezés fölé kerülnek
   drawEnemyBars(ctx, chud, es, o.x, o.y, vw, vh); drawDamageNumbers(ctx, chud, o.x, o.y, vw, vh); // S074: a színezés fölött, nézetenként (osztott és összeolvadt képernyőn is)
@@ -625,7 +636,7 @@ function render() {
   splitOffsets(split, offs);
   for (let i = 0; i < 2; i++) {
     const v = split.layout.views[i];
-    renderView(beginView(splitRend, i), offs[i], v.w, v.h, ci, previews);
+    renderView(beginView(splitRend, i), offs[i], v.w, v.h, ci, previews, i);
   }
   composeSplit(ctx, splitRend, mergeBlend(split)); // a két nézet + (az összeolvadással halványuló) osztóvonal a fő vászonra; a HUD/számláló fölé kerül
   const lv = leapView(leap, leapCtx());          // S086
@@ -635,6 +646,7 @@ function render() {
   ctx.fillStyle = '#9fb4d0';
   ctx.fillText(`Interlinked ${VERSION} (${VERSION_DATE})  FPS ${game.fps.toFixed(0)}  chunk ${world.chunks.size}/${chunkRend.cache.size}  obj ${objectCount(objects)}  nod ${nodes.depleted.size}  gnd ${ground.items.length}  en ${es.list.length}  int ${interact.total}  warp ${warpWhere(warp, game.players) || '-'}  ins ${instanceWhere(ins) || '-'}  mrg ${mergeBlend(split).toFixed(2)}  vch ${warpWhere(warp, game.players) || instanceWhere(ins) ? 0 : missingViewChunks(world, offs, split.layout)}`, 8, 8);
   drawClockLabel(ctx, clockLabel(ci, currentLang(), clock.speed), VIRTUAL_W);
+  drawWeatherLabel(ctx, weatherLabelKeys(wxViews).map(k => t(k)).join(' / '), VIRTUAL_W); // S089: az óra alatt (eltérő régiónál P1 / P2)
   const hudMenus = maskMenus(menuUi, tradeMenus(tradeUi, trade, menus)); // S044: a trade fülön / nyitott trade-ben a menü-váz nem látszik
   drawHud(ctx, game.players, hudMenus, VIRTUAL_W, VIRTUAL_H, undefined, undefined, game.wallets); // S036: + pénz; S029: játékosonkénti HUD az alsó sarkokban (a nézetek és a színezés fölött)
   drawAbilityStrips(ctx, abilities, game.players, hudMenus, VIRTUAL_W, VIRTUAL_H); // S074: a 2 képesség (cooldown) + mana/fókusz a HUD fölött
@@ -687,4 +699,4 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-window.__game = { hazards, hazard: (i, kind, e) => { hazards.exposure[i][kind] = e; }, upgrades, upUi, upgrade: (track, i = 0) => buyUpgrade(upgrades, upCtx(), track, i), leap, fastTravel, shards, shardFields, ins, mm, toEntrance, chud, lash, statuses, status: (i, id, secs, stacks) => applyStatus(statuses, i, id, { secs, stacks }), revival, kill: i => killHealth(healths[i]), es, loot, combat, spawner, wizard, ranger, healer, foe: (type, dx = 200, dy = 0) => spawnEnemy(es, type, players[0].x + dx, players[0].y + dy), healths, dmg: (i, n, type) => applyDamage(healths[i], { amount: n, type }), anims, paperdoll, select, obstacles, abilities, menuUi, prog, actlog, skills, craftUi, tradeUi, trade, stations, craft: (i, id, n = 1) => craft(inventories[i], getRecipe(recipes, id), craftCtx(i), n), game, split, splitRend, input, screen, tether, tc, vis, world, atlas, chunkRend, objects, objSprites, interact, warp, clock, dn, field, sorsko, menus, saveCtl, invUi, inventories, wallets, nodes, ground, drop: (i, id, n = 1) => dropItem(ground, id, n, players[i].x + 48, players[i].y, { toss: true }), give: (i, id, n = 1) => addItem(inventories[i], id, n), pay: (i, n = 1) => deposit(wallets[i], n) }; // give: fejlesztői segéd (a node-ok S037-ben bekötve; a földre dobott tárgy felvétele az S039-ben jön)
+window.__game = { weather, wxViews, setWeather: (kind, region) => setWeather(weather, region === undefined ? weatherRegion(players[0].x, players[0].y) : region, kind, clock.t), hazards, hazard: (i, kind, e) => { hazards.exposure[i][kind] = e; }, upgrades, upUi, upgrade: (track, i = 0) => buyUpgrade(upgrades, upCtx(), track, i), leap, fastTravel, shards, shardFields, ins, mm, toEntrance, chud, lash, statuses, status: (i, id, secs, stacks) => applyStatus(statuses, i, id, { secs, stacks }), revival, kill: i => killHealth(healths[i]), es, loot, combat, spawner, wizard, ranger, healer, foe: (type, dx = 200, dy = 0) => spawnEnemy(es, type, players[0].x + dx, players[0].y + dy), healths, dmg: (i, n, type) => applyDamage(healths[i], { amount: n, type }), anims, paperdoll, select, obstacles, abilities, menuUi, prog, actlog, skills, craftUi, tradeUi, trade, stations, craft: (i, id, n = 1) => craft(inventories[i], getRecipe(recipes, id), craftCtx(i), n), game, split, splitRend, input, screen, tether, tc, vis, world, atlas, chunkRend, objects, objSprites, interact, warp, clock, dn, field, sorsko, menus, saveCtl, invUi, inventories, wallets, nodes, ground, drop: (i, id, n = 1) => dropItem(ground, id, n, players[i].x + 48, players[i].y, { toss: true }), give: (i, id, n = 1) => addItem(inventories[i], id, n), pay: (i, n = 1) => deposit(wallets[i], n) }; // give: fejlesztői segéd (a node-ok S037-ben bekötve; a földre dobott tárgy felvétele az S039-ben jön)

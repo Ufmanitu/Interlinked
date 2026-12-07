@@ -19,6 +19,8 @@ const MODULES = [
   './game-warrior.js', './data-character.js', './game-registry.js', './game-race.js', // S055
   './game-status.js', // S072
   './game-tetherlash.js', // S073
+  './game-hazard.js', './render-hazard.js', // S088
+  './game-weather.js', './render-weather.js', // S089 (a 600 kockás időjárás-smoke a test-weather.js-ben)
 ];
 const FRAMES = 600;
 const DT = 1 / 60;
