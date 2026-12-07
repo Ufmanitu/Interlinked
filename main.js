@@ -87,9 +87,11 @@ import { createCombat, makeHurt, stepCombat, attachCombat } from './game-combat.
 import { createLash, stepLash } from './game-tetherlash.js'; // S073: póráz mint fegyver (lendítés; opcionális)
 import { drawCombat, drawHitFlashes } from './render-combat.js';
 import { attachWarrior } from './game-warrior.js';
-import { attachWizard, stepWizard, lightSources } from './game-wizard.js';
+import { attachWizard, stepWizard, lightSources, lightAt } from './game-wizard.js';
 import { attachRanger, stepRanger, createHiddens, createAnchors } from './game-ranger.js';
-import { attachHealer, stepHealer } from './game-healer.js';
+import { attachHealer, stepHealer, wardOf } from './game-healer.js';
+import { HAZARD_TEXTS, createHazards, stepHazards, relieveHazards, clearHazards } from './game-hazard.js'; // S088: környezeti veszélyek (hideg, sötét, méreg, hőség)
+import { drawHazardZones, drawHazardMeters } from './render-hazard.js';
 import { SAVE_TEXTS, SECTIONS, createSaveController, bindSaveKeys, stepSaveToast, runSaveAction } from './game-save.js';
 
 initDebug();
@@ -114,6 +116,7 @@ registerTexts(COMBATHUD_TEXTS, '');           // S074: hud.mana, hud.focus      
 registerTexts(OBSTACLE_TEXTS, '');            // S060: obstacle.<id>, obstacle.tag.<TAG>, act.clear
 registerTexts(FASTTRAVEL_TEXTS, 'ft.');       // S085: Sorsugrás szövegei (ft.*)
 registerTexts(LEAP_TEXTS, '');                // S086: leap.*, save.err.leap
+registerTexts(HAZARD_TEXTS, '');              // S088: hazard.*
 registerTexts(UPGRADE_TEXTS, '');             // S087: upg.*, act.upgrade, save.err.upgrades
 for (const l of ['hu', 'en']) for (const k of Object.keys(OBSTACLE_TEXTS[l])) if (k.startsWith('act.')) INTERACT_TEXT[l][k] = OBSTACLE_TEXTS[l][k]; // S060: a prompt az ideiglenes INTERACT_TEXT-ből olvas
 for (const l of ['hu', 'en']) for (const k of Object.keys(UPGRADE_TEXTS[l])) if (k.startsWith('act.')) INTERACT_TEXT[l][k] = UPGRADE_TEXTS[l][k]; // S087
@@ -341,10 +344,11 @@ const healths = createPlayerHealths(players); // S066: játékosonként Health; 
 // S070: az elesett játékos nem game over: a társ a közelben tartott interakció-gombbal élesztheti (a gyógyító 2x gyorsabban); mindketten elesve / lejárt idő -> vissza a Sorskőhöz (kis pénz-büntetés)
 const statuses = createStatuses({ healths });  // S072: játékosonkénti státuszok (időzítő, halmozás, DoT a Health-en át); a sebzés-esemény státuszt ad
 connectStatuses(statuses);
+const hazards = createHazards({ anchor: spot, healths, statuses }); // S088: IDEIGLENES példa-zónák a kezdőhelytől távol (HAZARD_ZONES); a kitettség nincs mentve
 const revival = createRevive({ checkpoint: { id: 'sorsko', x: spot.x, y: spot.y } });
 saveCtl.ctx.revival = revival; // S083: a visszatérési pont mentése ('cp' szekció)
 let wipeToast = 0; // mp: a visszatérés üzenete
-onRevive(revival, ev => { if (ev.type === 'down') clearStatuses(statuses, ev.player, 'down'); if (ev.type === 'wipe') { clearStatuses(statuses, undefined, 'wipe'); wipeToast = 3; const was = instanceWhere(ins); if (was) exitInstance(ins, players, { place: false, force: true, reason: 'wipe' }); if (was) afterInstance(); else afterLoad(); } }); // S076: instance-ben a visszatérés a Sorskőhöz egyben kilépés // a kamera, a nézetek és a chunkok a ponthoz ugranak
+onRevive(revival, ev => { if (ev.type === 'down') { clearStatuses(statuses, ev.player, 'down'); clearHazards(hazards, ev.player); } if (ev.type === 'wipe') { clearStatuses(statuses, undefined, 'wipe'); clearHazards(hazards); wipeToast = 3; const was = instanceWhere(ins); if (was) exitInstance(ins, players, { place: false, force: true, reason: 'wipe' }); if (was) afterInstance(); else afterLoad(); } }); // S076: instance-ben a visszatérés a Sorskőhöz egyben kilépés // a kamera, a nézetek és a chunkok a ponthoz ugranak
 // S069: ellenfelek (rácsos A* AI), régióhoz kötött spawn, harc (hitbox/lövedék/visszalökés) és a kaszt-képességek hatása (a class-modulok UTÁN az attachCombat).
 const es = createEnemySystem({ seed: WORLD_SEED });
 const combat = createCombat();
@@ -358,7 +362,7 @@ const abEnv = { players, enemies: (o, r) => enemiesNear(es, o, r), damage: (e, a
 attachWarrior(abilities, { ...abEnv, breakables: obstacles.breakables });
 const wizard = attachWizard(abilities, { ...abEnv, flammables: obstacles.flammables });
 const ranger = attachRanger(abilities, { ...abEnv, hiddens: createHiddens([]), anchors: createAnchors([]) });
-const healer = attachHealer(abilities, { players, heal: (p, n) => healHealth(healths[p.index], n), cleanse: (p, info) => cleanseStatuses(statuses, info.target) }); // S072: a tisztítás a státuszokat oldja
+const healer = attachHealer(abilities, { players, heal: (p, n) => healHealth(healths[p.index], n), cleanse: (p, info) => { relieveHazards(hazards, info.target, 0.5, ['poison', 'dark']); return cleanseStatuses(statuses, info.target); } }); // S088: a tisztítás a méreg/sötét kitettséget is oldja // S072: a tisztítás a státuszokat oldja
 attachCombat(abilities, combat, { players }); // felülírja a strike/shoot kezelőjét
 const chud = createCombatHud(); connectCombatHud(chud, { players, healths, enemySys: es }); // S074: lebegő sebzés-számok + ellenség-életcsík időzítők (a Health-eseményekből)
 const lash = createLash(); // S073: a feszes, forgó fonal megsebzi az ellenséget (a visszalökés a póráz-rendszerben külön lépés: tether.knock)
@@ -424,6 +428,7 @@ function update(dt) {
   stepEnemies(es, game.players, dt, { walls, solidTile, healths, hurt }); // S069: AI -> a támadás a combat.hurt-ön át (i-frame, visszalökés)
   stepLash(lash, { players: game.players, enemySys: es, tether, combat }, dt); // S073: póráz-lendítés (a stepTetherSystem UTÁN: p.vx/vy a tényleges sebesség; a stepCombat ELŐTT: a visszalökést ez a kocka lépi)
   stepCombat(combat, { players: game.players, healths, enemySys: es, walls }, dt); // S068: hitbox/lövedék/visszalökés (a stepEnemies UTÁN)
+  stepHazards(hazards, game.players, dt, { inventories: game.inventories, tagsOf, lit: (x, y) => lightAt(wizard, x, y), guard: i => (wardOf(healer, i) ? 0.5 : 0) }); // S088: kitettség -> státusz/sebzés (a stepStatuses ELŐTT); védelem: tárgy-tag, faj-tag, varázsló fénye, gyógyító oltalma (felez)
   stepStatuses(statuses, dt); syncStatusesToPlayers(statuses, game.players); // S072: időzítők, DoT (a Health-en át), p.statuses/p.statusFx; a stepRevive ELŐTT: a DoT-halált még ebben a kockában észleli
   stepRevive(revival, { players: game.players, healths, wallets, inputs: inputs0, speed: j => (game.players[j].class === 'healer' ? 2 : 1) }, dt); // S070: elesés-észlelés, élesztés, visszatérés (a Health-szinkron ELŐTT)
   if (wipeToast > 0) wipeToast -= dt;
@@ -586,6 +591,7 @@ function renderView(ctx, o, vw, vh, ci, previews) {
   drawSorskoRing(ctx, sorsko, ringA, o.x, o.y, vw, vh); // halvány határ-gyűrű, a határhoz közeledve erősödik
   for (const z of shardFields.zones) drawSorskoRing(ctx, z, ringAlpha(z, ringStrength(z, game.players)), o.x, o.y, vw, vh); // S083: a szilánk-mezők határ-gyűrűje
   drawGroundItems(ctx, ground, o.x, o.y, vw, vh); // S039: a földi tárgyak a fonal alatt, a y-sorted objektumok alatt
+  drawHazardZones(ctx, hazards, o.x, o.y, vw, vh); // S088: zóna-színezés a talajon
   drawObstacles(ctx, o, vw, vh); // S060: greybox (S103/S121 cseréli)
   drawTether(ctx, o);
   drawList.length = 0;
@@ -600,7 +606,9 @@ function renderView(ctx, o, vw, vh, ci, previews) {
   drawHitFlashes(ctx, combat, o.x, o.y, vw, vh);
   drawRevive(ctx, o, vw, vh); // S070
   drawDarknessVignette(ctx, statuses, game.players, o.x, o.y, vw, vh); // S072: sötétség-státusz: a játékos körül szűkül a látótáv
-  drawDayNight(ctx, dn, ci.minuteOfDay, vw, vh); // a promptok a színezés fölé kerülnek
+  drawDayNight(ctx, dn, ci.minuteOfDay, vw, vh);
+  drawHazardMeters(ctx, hazards, game.players, o.x, o.y, vw, vh); // S088: kitettség-sávok (a színezés fölött)
+  // a promptok a színezés fölé kerülnek
   drawEnemyBars(ctx, chud, es, o.x, o.y, vw, vh); drawDamageNumbers(ctx, chud, o.x, o.y, vw, vh); // S074: a színezés fölött, nézetenként (osztott és összeolvadt képernyőn is)
   drawInteractPrompts(ctx, interact, o.x, o.y, vw, vh, { debug: tc.hud, lang: currentLang() }); // promptok a tárgyak fölött, zónák a debug HUD-dal
   drawShardPreview(ctx, previews, o.x, o.y, vw, vh); // S082: felállítás-előnézet (zöld/piros)
@@ -679,4 +687,4 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-window.__game = { upgrades, upUi, upgrade: (track, i = 0) => buyUpgrade(upgrades, upCtx(), track, i), leap, fastTravel, shards, shardFields, ins, mm, toEntrance, chud, lash, statuses, status: (i, id, secs, stacks) => applyStatus(statuses, i, id, { secs, stacks }), revival, kill: i => killHealth(healths[i]), es, loot, combat, spawner, wizard, ranger, healer, foe: (type, dx = 200, dy = 0) => spawnEnemy(es, type, players[0].x + dx, players[0].y + dy), healths, dmg: (i, n, type) => applyDamage(healths[i], { amount: n, type }), anims, paperdoll, select, obstacles, abilities, menuUi, prog, actlog, skills, craftUi, tradeUi, trade, stations, craft: (i, id, n = 1) => craft(inventories[i], getRecipe(recipes, id), craftCtx(i), n), game, split, splitRend, input, screen, tether, tc, vis, world, atlas, chunkRend, objects, objSprites, interact, warp, clock, dn, field, sorsko, menus, saveCtl, invUi, inventories, wallets, nodes, ground, drop: (i, id, n = 1) => dropItem(ground, id, n, players[i].x + 48, players[i].y, { toss: true }), give: (i, id, n = 1) => addItem(inventories[i], id, n), pay: (i, n = 1) => deposit(wallets[i], n) }; // give: fejlesztői segéd (a node-ok S037-ben bekötve; a földre dobott tárgy felvétele az S039-ben jön)
+window.__game = { hazards, hazard: (i, kind, e) => { hazards.exposure[i][kind] = e; }, upgrades, upUi, upgrade: (track, i = 0) => buyUpgrade(upgrades, upCtx(), track, i), leap, fastTravel, shards, shardFields, ins, mm, toEntrance, chud, lash, statuses, status: (i, id, secs, stacks) => applyStatus(statuses, i, id, { secs, stacks }), revival, kill: i => killHealth(healths[i]), es, loot, combat, spawner, wizard, ranger, healer, foe: (type, dx = 200, dy = 0) => spawnEnemy(es, type, players[0].x + dx, players[0].y + dy), healths, dmg: (i, n, type) => applyDamage(healths[i], { amount: n, type }), anims, paperdoll, select, obstacles, abilities, menuUi, prog, actlog, skills, craftUi, tradeUi, trade, stations, craft: (i, id, n = 1) => craft(inventories[i], getRecipe(recipes, id), craftCtx(i), n), game, split, splitRend, input, screen, tether, tc, vis, world, atlas, chunkRend, objects, objSprites, interact, warp, clock, dn, field, sorsko, menus, saveCtl, invUi, inventories, wallets, nodes, ground, drop: (i, id, n = 1) => dropItem(ground, id, n, players[i].x + 48, players[i].y, { toss: true }), give: (i, id, n = 1) => addItem(inventories[i], id, n), pay: (i, n = 1) => deposit(wallets[i], n) }; // give: fejlesztői segéd (a node-ok S037-ben bekötve; a földre dobott tárgy felvétele az S039-ben jön)

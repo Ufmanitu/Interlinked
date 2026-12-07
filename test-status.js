@@ -1,4 +1,4 @@
-// Státuszhatások tesztjei (S072). Importja: test-index.js, game-status.js, render-status.js, game-health.js, game-player.js, game-encumbrance.js, game-healer.js, game-ability.js, game-registry.js, game-revive.js
+// Státuszhatások (S072) és környezeti veszélyek (S088, 'hazard:' tesztek a fájl végén) tesztjei. Importja: game-hazard.js, render-hazard.js, data-items.js, game-inventory.js, test-index.js, game-status.js, render-status.js, game-health.js, game-player.js, game-encumbrance.js, game-healer.js, game-ability.js, game-registry.js, game-revive.js
 import { test, assert, eq, near } from './test-index.js';
 import {
   STATUS_IDS, STATUS_DEFS, STATUS_ON_DAMAGE, STATUS_CONFIG, STATUS_TEXTS, sanitizeStatusConfig, createStatuses, onStatus, applyStatus, statusOf, hasStatus,
@@ -12,6 +12,13 @@ import { HEALER_CONFIG, attachHealer } from './game-healer.js';
 import { createAbilitySystem, castAbility, stepAbilities } from './game-ability.js';
 import { createCharacterRegistry } from './game-registry.js';
 import { HUD_CONFIG, hudLayout, menuLayout, createMenus } from './game-hud.js';
+import {
+  HAZARD_KINDS, HAZARD_DEFS, HAZARD_CONFIG, HAZARD_ZONES, HAZARD_TEXTS, sanitizeZone, zoneIntensity, createHazards, onHazard, hazardIntensity, hazardProtection,
+  stepHazards, relieveHazards, clearHazards, hazardView,
+} from './game-hazard.js';
+import { HAZARD_STYLE, drawHazardZones, hazardBarRects, drawHazardMeters } from './render-hazard.js';
+import { createItemRegistry } from './data-items.js';
+import { createInventory, addItem } from './game-inventory.js';
 
 const mk = (o = {}) => {
   const healths = [createHealth({ max: 100, resist: o.resist0 }), createHealth({ max: 100 })];
@@ -306,3 +313,218 @@ test('status: 3600 kockás smoke – két játékos, véletlen sebzés/tisztít�
   }
   assert(deaths > 0 && maxSeen >= 2 && ss.stats.ticks > 20, `a smoke lefedte a kimeneteket: halál ${deaths}, max ${maxSeen}, csapás ${ss.stats.ticks}`);
 });
+
+// ---- S088: környezeti veszélyek ----
+const Z = (o = {}) => ({ id: 'z1', kind: 'cold', shape: 'circle', x: 0, y: 0, r: 500, intensity: 1, ...o });
+function mkh(o = {}) {
+  const healths = [createHealth({ max: o.max || 100, resist: o.resist0 }), createHealth({ max: o.max || 100 })];
+  const ss = createStatuses({ healths });
+  connectStatuses(ss);
+  const hz = createHazards({ zones: o.zones || [Z()], anchor: o.anchor, healths, statuses: ss });
+  const ps = [createPlayer(0, o.x0 === undefined ? 0 : o.x0, 0), createPlayer(1, 5000, 5000)];
+  return { hz, ss, healths, ps };
+}
+function hrun(h, secs, ctx, dt = 1 / 60) { let t = 0; const ev = []; while (t < secs - 1e-9) { const d = Math.min(dt, secs - t); ev.push(...stepHazards(h.hz, h.ps, d, ctx)); stepStatuses(h.ss, d); t += d; } return ev; }
+const cloakReg = createItemRegistry([{ id: 'cloak', stack: 1, weight: 1, value: 1, tags: ['MELEG'] }, { id: 'lamp', stack: 1, weight: 1, value: 1, tags: ['FÁKLYA'] }, { id: 'rock', stack: 9, weight: 1, value: 1, tags: [] }]);
+function invWith(...ids) { const inv = createInventory(cloakReg, 8); for (const id of ids) addItem(inv, id, 1); return inv; }
+
+test('hazard: adat – 4 fajta, érvényes def-ek, HU/EN szövegek, a példa-zónák érvényesek', () => {
+  eq(HAZARD_KINDS.join(), 'cold,dark,poison,heat');
+  const orders = new Set();
+  for (const k of HAZARD_KINDS) {
+    const d = HAZARD_DEFS[k];
+    assert(d && d.warn > 0 && d.warn < d.harm && d.harm <= 1 && d.rate > 0 && d.decay > 0, 'küszöbök: ' + k);
+    assert(Object.isFrozen(d) && Object.isFrozen(d.protect) && /^#[0-9a-f]{6}$/.test(d.color), 'fagyasztott/szín: ' + k);
+    assert(!orders.has(d.order), 'egyedi sorrend'); orders.add(d.order);
+    if (d.status) assert(STATUS_IDS.includes(d.status.id) && d.status.warn >= 1 && d.status.harm >= d.status.warn && d.status.harm <= STATUS_DEFS[d.status.id].maxStacks && d.status.secs > 0, 'státusz: ' + k);
+    if (d.dmg) assert(['fire', 'poison', 'frost', 'dark', 'physical', 'heat'].includes(d.dmg.type) && d.dmg.dps > 0, 'sebzés: ' + k);
+    assert(d.status || d.dmg, 'van hatása: ' + k);
+    for (const p of d.protect) assert(/^[A-ZÁÉÍÓÖŐÚÜŰ_]+$/.test(p.tag) && p.value > 0 && p.value <= 1, 'védelem: ' + k);
+    for (const key of ['hazard.' + k, 'hazard.warn.' + k]) assert(HAZARD_TEXTS.hu[key] && HAZARD_TEXTS.en[key], 'szöveg: ' + key);
+  }
+  eq(Object.keys(HAZARD_TEXTS.hu).join(), Object.keys(HAZARD_TEXTS.en).join(), 'azonos kulcsok');
+  assert(Object.isFrozen(HAZARD_CONFIG) && Object.isFrozen(HAZARD_STYLE) && Object.isFrozen(HAZARD_ZONES) && Object.isFrozen(HAZARD_DEFS));
+  const hz = createHazards({ anchor: { x: 100, y: 100 } });
+  eq(hz.zones.length, HAZARD_ZONES.length, 'minden példa-zóna érvényes'); eq(hz.errors.length, 0);
+  eq(new Set(hz.zones.map(z => z.kind)).size, 4, 'fajtánként egy példa');
+  assert(hz.zones.every(z => z.x > 100 + 1000 || z.x < 100 - 1000 || z.y > 100 + 1000 || z.y < 100 - 1000), 'a példa-zónák távol a kezdőhelytől');
+});
+
+test('hazard: zóna – kör/sáv/téglalap, horgony, hibás és duplikált zóna kiesik', () => {
+  const c = sanitizeZone(Z({ x: 10, y: 20, r: 100, band: 40, intensity: 0.5 }), { x: 100, y: 200 });
+  eq(c.x, 110); eq(c.y, 220); assert(Object.isFrozen(c));
+  near(zoneIntensity(c, 110, 220), 0.5); near(zoneIntensity(c, 110 + 60, 220), 0.5, 1e-9, 'a sáv belső széle'); near(zoneIntensity(c, 110 + 80, 220), 0.25, 1e-9, 'sáv közepe');
+  eq(zoneIntensity(c, 110 + 100, 220), 0, 'a határon kívül'); eq(zoneIntensity(c, NaN, 0), 0); eq(zoneIntensity(null, 0, 0), 0);
+  const r = sanitizeZone({ id: 'box', kind: 'heat', shape: 'rect', x: 0, y: 0, w: 64, h: 32 });
+  eq(zoneIntensity(r, 0, 0), 1); eq(zoneIntensity(r, 63.9, 31.9), 1); eq(zoneIntensity(r, 64, 10), 0); eq(zoneIntensity(r, -1, 10), 0);
+  const bad = [null, 5, {}, Z({ id: 'X' }), Z({ id: 'a' }), Z({ kind: 'fire' }), Z({ x: NaN }), Z({ r: 0 }), Z({ r: -3 }), Z({ r: 1e9 }), Z({ intensity: 0 }), Z({ intensity: 1.5 }), Z({ band: -1 }), Z({ shape: 'tri' }),
+    { id: 'rr', kind: 'cold', shape: 'rect', x: 0, y: 0, w: 0, h: 5 }, { id: 'rr', kind: 'cold', shape: 'rect', x: 0, y: 0, w: 5, h: NaN }];
+  for (const b of bad) eq(sanitizeZone(b), null, 'hibás: ' + JSON.stringify(b));
+  eq(sanitizeZone(Z({ band: 9999, r: 50 })).band, 50, 'a sáv a sugárra szorítva');
+  const hz = createHazards({ zones: [Z(), Z(), Z({ id: 'z2', kind: 'dark' }), null, Z({ id: 'bad!' })] });
+  eq(hz.zones.length, 2); eq(hz.errors.length, 3);
+  eq(createHazards({ zones: 'x' }).zones.length, HAZARD_ZONES.length, 'nem tömb -> alap'); eq(createHazards().zones.length, HAZARD_ZONES.length);
+  near(hazardIntensity(hz, 0, 0, 'cold'), 1); eq(hazardIntensity(hz, 0, 0, 'poison'), 0); eq(hazardIntensity(hz, 9999, 0, 'cold'), 0); eq(hazardIntensity(hz, 0, 0, 'bogus'), 0); eq(hazardIntensity(null, 0, 0, 'cold'), 0);
+});
+
+test('hazard: kitettség – a rate szerint nő, a net-nél megáll, gyenge zóna a küszöb alatt marad, kilépve a decay szerint csökken', () => {
+  const h = mkh({ zones: [Z({ intensity: 0.2 })] });
+  hrun(h, 3);
+  near(h.hz.exposure[0].cold, 0.2, 1e-9, 'a net-nél megáll'); eq(h.hz.stage[0].cold, 0, 'a küszöb (.3) alatt nincs szint');
+  eq(h.ss.slots[0].size, 0, 'nincs státusz'); eq(h.healths[0].hp, 100, 'nincs sebzés');
+  const g = mkh();
+  hrun(g, 1);
+  near(g.hz.exposure[0].cold, HAZARD_DEFS.cold.rate, 1e-6, '1 mp = rate');
+  hrun(g, 2); near(g.hz.exposure[0].cold, 3 * HAZARD_DEFS.cold.rate, 1e-6);
+  hrun(g, 20); near(g.hz.exposure[0].cold, 1, 1e-9, 'teljes zónában 1-ig nő');
+  g.ps[0].x = 9000;
+  hrun(g, 1); near(g.hz.exposure[0].cold, 1 - HAZARD_DEFS.cold.decay, 1e-6, 'kint csökken');
+  hrun(g, 10); eq(g.hz.exposure[0].cold, 0); eq(g.hz.stage[0].cold, 0);
+  eq(g.hz.exposure[1].cold, 0, 'a társ messze áll: nincs kitettség'); eq(g.hz.exposure[0].dark, 0, 'más fajta érintetlen');
+  const w = mkh({ zones: [Z({ r: 400, band: 400 })], x0: 300 }); hrun(w, 30); near(w.hz.exposure[0].cold, 0.25, 1e-9, 'a sávban a részleges intenzitás a plafon');
+});
+
+test('hazard: védelem – tag (tárgy, faj, p.tags), fény, képesség, menedék; 1−Π(1−v); hibás horog = nincs védelem', () => {
+  const h = mkh({ zones: [Z(), Z({ id: 'z2', kind: 'dark' })] }), p = h.ps[0];
+  const P = (k, ctx) => hazardProtection(h.hz, 0, k, p, ctx);
+  eq(P('cold', {}), 0); eq(P('cold'), 0);
+  near(P('cold', { inventories: [invWith('cloak'), null] }), 0.6, 1e-9, 'MELEG az inventoryban');
+  near(P('cold', { inventories: [invWith('lamp'), null] }), 0.2, 1e-9, 'a fáklya kicsit véd a hideg ellen');
+  near(P('cold', { inventories: [invWith('cloak', 'lamp'), null] }), 1 - 0.4 * 0.8, 1e-9, 'két forrás: 1−Π(1−v)');
+  near(P('cold', { inventories: [invWith('rock'), null] }), 0, 1e-9, 'tag nélküli tárgy nem véd');
+  eq(P('cold', { inventories: [invWith('cloak'), null], tagsOf: () => ['MELEG'] }) , 0.6, 'ugyanaz a tag kétszer nem számít duplán');
+  near(P('dark', { tagsOf: i => (i === 0 ? ['SÖTÉTLÁTÁS'] : []) }), 1, 1e-9, 'faj-tag: sötétlátás');
+  p.tags = ['FÁKLYA']; near(P('dark', {}), 1, 1e-9, 'p.tags'); p.tags = undefined;
+  eq(P('dark', { lit: () => true }), 1, 'a fény teljes védelem'); eq(P('dark', { lit: () => false }), 0); eq(P('dark', { lit: () => 'igen' }), 0, 'csak a true számít');
+  eq(P('cold', { lit: () => true }), 0, 'a fény a hideg ellen nem véd');
+  near(P('cold', { guard: (i, k) => (k === 'cold' ? 0.5 : 0) }), 0.5, 1e-9, 'képesség/ital horog'); eq(P('poison', { guard: (i, k) => (k === 'cold' ? 0.5 : 0) }), 0);
+  near(P('cold', { shelter: () => 0.3, guard: () => 0.5 }), 1 - 0.5 * 0.7, 1e-9, 'menedék + horog');
+  eq(P('cold', { guard: () => 7 }), 1, 'a horog-érték 1-re szorítva'); eq(P('cold', { guard: () => -3 }), 0);
+  eq(P('cold', { guard: () => NaN, shelter: () => 'x', tagsOf: () => { throw new Error('rossz'); }, inventories: [{ slots: 5 }] }), 0, 'hibás horog nem dob, nincs védelem');
+  assert(h.hz.lastError, 'a hibát a lastError őrzi');
+  eq(P('bogus', {}), 0); eq(hazardProtection(h.hz, 5, 'cold', p, {}), 0); eq(hazardProtection(h.hz, 0, 'cold', null, {}), 0);
+  const e = mkh(); hrun(e, 20, { guard: () => 1 }); eq(e.hz.exposure[0].cold, 0, 'teljes védelem: nincs kitettség');
+  const q = mkh(); hrun(q, 20, { inventories: [invWith('cloak'), null] }); near(q.hz.exposure[0].cold, 0.4, 1e-9, 'részleges védelem: a plafon 1−védelem'); eq(q.hz.stage[0].cold, 1, '.4 >= warn .3, de < harm .65');
+});
+
+test('hazard: hatások – hideg (lassítás, majd fagy-sebzés), hőség (sebzés + ellenállás), méreg (stackek), sötét (státusz)', () => {
+  const c = mkh();
+  hrun(c, 2); eq(c.hz.stage[0].cold, 0, '2 mp: .24 < warn');
+  hrun(c, 2); eq(c.hz.stage[0].cold, 1); assert(statusOf(c.ss, 0, 'slow') && statusOf(c.ss, 0, 'slow').stacks >= 1, 'lassítás a figyelmeztetésnél'); eq(c.healths[0].hp, 100, 'még nincs sebzés');
+  hrun(c, 6); eq(c.hz.stage[0].cold, 2); assert(c.healths[0].hp < 100, 'a kár-szinten sebez'); assert(statusOf(c.ss, 0, 'slow').stacks >= 2);
+  const hp = c.healths[0].hp; assert(c.hz.stats.damage > 0);
+  eq(c.healths[1].hp, 100, 'a társ érintetlen'); assert(hp > 0);
+  const k = mkh({ zones: [Z({ kind: 'heat' })] }); hrun(k, 12);
+  eq(k.hz.stage[0].heat, 2); const lost = 100 - k.healths[0].hp; assert(lost > 0, 'hőség-sebzés');
+  const r = mkh({ zones: [Z({ kind: 'heat' })], resist0: { heat: 0.5 } }); hrun(r, 12);
+  near(100 - r.healths[0].hp, lost / 2, 1.5, 'a Health ellenállása érvényes');
+  const i = mkh({ zones: [Z({ kind: 'heat' })] }); i.healths[0].invuln = 60; hrun(i, 12); assert(i.healths[0].hp < 100, 'az i-frame nem véd a hőség ellen');
+  const p = mkh({ zones: [Z({ kind: 'poison', intensity: 1 })] }); hrun(p, 8);
+  assert(statusOf(p.ss, 0, 'poison') && p.healths[0].hp < 100, 'méreg: státusz + DoT'); hrun(p, 12);
+  assert(statusOf(p.ss, 0, 'poison').stacks >= 3 && statusOf(p.ss, 0, 'poison').stacks <= 5, 'a kár-szinten legalább 3 stack: ' + statusOf(p.ss, 0, 'poison').stacks);
+  const d = mkh({ zones: [Z({ kind: 'dark' })] }); hrun(d, 3); assert(statusOf(d.ss, 0, 'darkness'), 'sötétség-státusz'); assert(effectsOf(d.ss, 0).visionMul < 1);
+  const f = mkh({ zones: [Z({ kind: 'dark' })] }); hrun(f, 30, { lit: () => true }); eq(f.healths[0].hp, 100); eq(f.ss.slots[0].size, 0, 'fénynél nincs sötét-hatás');
+  const dead = mkh({ zones: [Z({ kind: 'heat', intensity: 1 })], max: 5 }); hrun(dead, 30);
+  assert(dead.healths[0].dead, 'a hőség megölheti'); eq(dead.hz.exposure[0].heat, 0, 'a halott kitettsége nullázódik'); eq(dead.ss.slots[0].size, 0);
+  const nos = createHazards({ zones: [Z({ kind: 'heat' })] }); const ps = [createPlayer(0, 0, 0), createPlayer(1, 9e3, 9e3)];
+  for (let n = 0; n < 900; n++) stepHazards(nos, ps, 1 / 60); assert(nos.exposure[0].heat > 0.5, 'Health/státusz nélkül is fut');
+});
+
+test('hazard: események – enter/leave, szint-váltás hiszterézissel, státusz/sebzés esemény, hibázó figyelő nem állít meg', () => {
+  const h = mkh({ zones: [Z({ kind: 'heat' })] }), seen = [];
+  onHazard(h.hz, e => seen.push(e)); onHazard(h.hz, () => { throw new Error('figyelő'); }); const off = onHazard(h.hz, () => seen.push({ type: 'x' }));
+  off(); eq(onHazard(null, () => {})(), undefined);
+  hrun(h, 12);
+  eq(seen[0].type, 'enter'); eq(seen[0].kind, 'heat');
+  const st = seen.filter(e => e.type === 'stage'); eq(st.map(e => e.to).join(), '1,2', 'felfelé: 0 -> 1 -> 2');
+  assert(seen.some(e => e.type === 'status' && e.id === 'slow') && seen.some(e => e.type === 'damage' && e.amount > 0), 'státusz- és sebzés-esemény');
+  assert(!seen.some(e => e.type === 'x') && h.hz.lastError === 'figyelő');
+  h.ps[0].x = 9000; seen.length = 0; hrun(h, 12);
+  assert(seen.some(e => e.type === 'leave') && seen.filter(e => e.type === 'stage').map(e => e.to).join() === '1,0', 'lefelé: 2 -> 1 -> 0: ' + JSON.stringify(seen.filter(e => e.type === 'stage').map(e => e.to)));
+  // hiszterézis: a küszöb körül ingadozó net nem villogtat
+  const w = mkh({ zones: [Z({ kind: 'cold', intensity: 0.31 })] }); const flips = []; onHazard(w.hz, e => { if (e.type === 'stage') flips.push(e.to); });
+  for (let n = 0; n < 600; n++) { w.hz.zones = [Z({ kind: 'cold', intensity: n % 2 ? 0.31 : 0.29 })]; hrun(w, 0.5); }
+  assert(flips.length <= 2, 'nincs villogás a küszöbnél: ' + flips.join());
+  const v = mkh({ zones: [Z({ kind: 'cold', intensity: 1 })] }); hrun(v, 12); eq(v.hz.stage[0].cold, 2); const hf = []; onHazard(v.hz, e => { if (e.type === 'stage') hf.push(e.to); });
+  for (let n = 0; n < 40; n++) { v.hz.zones = [Z({ kind: 'cold', intensity: n % 2 ? 0.66 : 0.63 })]; hrun(v, 1); }
+  eq(v.hz.stage[0].cold, 2, 'a kár-szint (harm .65) körül a hiszterézis tartja'); eq(hf.length, 0, 'nincs szint-váltás: ' + hf.join());
+  assert(h.hz.events.length <= HAZARD_CONFIG.maxEvents, 'az eseménynapló korlátos');
+});
+
+test('hazard: ambient horog (időjárás) – a zónával max-ot ad, hibás érték/kivétel nem dob; relieve és clear', () => {
+  const h = mkh({ zones: [Z({ kind: 'cold', intensity: 0.3 })] });
+  hrun(h, 30, { ambient: () => ({ cold: 0.8 }) }); near(h.hz.exposure[0].cold, 0.8, 1e-9, 'a nagyobb számít (nem összeg)');
+  hrun(h, 30, { ambient: () => ({ cold: 0.1 }) }); near(h.hz.exposure[0].cold, 0.3, 1e-9, 'a zóna marad');
+  const a = mkh({ zones: [] }); hrun(a, 30, { ambient: (x, y, i) => (i === 0 ? { heat: 0.5, bogus: 1, dark: 'x', poison: NaN } : null) });
+  near(a.hz.exposure[0].heat, 0.5, 1e-9, 'zóna nélkül is csak a horog'); eq(a.hz.exposure[0].dark, 0); eq(a.hz.exposure[0].poison, 0); eq(a.hz.exposure[1].heat, 0, 'a társ nem kap');
+  const t = mkh({ zones: [] }); hrun(t, 1, { ambient: () => { throw new Error('rossz'); } }); eq(t.hz.exposure[0].cold, 0); assert(t.hz.lastError, 'ambient-hiba a lastError-ban');
+  const r = mkh({ zones: [Z(), Z({ id: 'zp', kind: 'poison' })], max: 5000 }); hrun(r, 20);
+  const e0 = r.hz.exposure[0].cold; eq(relieveHazards(r.hz, 0, 0.5, ['poison']), 1); near(r.hz.exposure[0].cold, e0, 1e-12, 'csak a kért fajta'); near(r.hz.exposure[0].poison, Math.max(0, 1 - 0.5 - 0), 0.31);
+  eq(relieveHazards(r.hz, 0, 5), 2, 'mind'); eq(r.hz.exposure[0].cold, 0); eq(relieveHazards(r.hz, 0, -1), 0); eq(relieveHazards(r.hz, 7, 1), 0); eq(relieveHazards(null, 0, 1), 0); eq(relieveHazards(r.hz, 0, NaN), 0);
+  hrun(r, 20); const cleared = clearHazards(r.hz, 0); assert(cleared >= 2, 'törölt fajták: ' + cleared); eq(r.hz.exposure[0].cold, 0); eq(r.hz.stage[0].cold, 0); eq(r.hz.inside[0].cold, false);
+  assert(r.hz.exposure[1].cold === 0, 'társ'); eq(clearHazards(r.hz, 9), 0); eq(clearHazards(null), 0); eq(clearHazards(r.hz), 0, 'a második törlés nem talál semmit');
+  eq(stepHazards(r.hz, null, 1, {}).length, 0); eq(stepHazards(r.hz, r.ps, NaN, {}).length, 0); eq(stepHazards(r.hz, r.ps, -1, {}).length, 0); eq(stepHazards(null, r.ps, 1).length, 0);
+  eq(stepHazards(r.hz, [{ x: NaN, y: 0 }, null], 1, {}).length, 0, 'hibás játékos kimarad');
+});
+
+test('hazard: healer – a tisztítás kitettséget old, a ward-horog véd; nézet és halál-törlés', () => {
+  const h = mkh({ zones: [Z({ kind: 'poison' })] }); hrun(h, 10);
+  const before = h.hz.exposure[0].poison; assert(before > 0.5);
+  const reg = createCharacterRegistry();
+  const players = [createPlayer(0, 0, 0), createPlayer(1, 40, 0)]; players[0].class = 'healer'; players[1].class = 'healer';
+  const ab = createAbilitySystem({ reg }); const hl = attachHealer(ab, { players, cleanse: (p, info) => { relieveHazards(h.hz, info.target, 0.5, ['poison']); return cleanseStatuses(h.ss, info.target); } });
+  assert(hl && typeof hl.detach === 'function');
+  const view = hazardView(h.hz, 0); eq(view.length, 1); eq(view[0].kind, 'poison'); eq(view[0].nameKey, 'hazard.poison'); eq(view[0].warnKey, 'hazard.warn.poison'); eq(view[0].stage, 2);
+  relieveHazards(h.hz, 0, 0.5, ['poison']); near(h.hz.exposure[0].poison, before - 0.5, 1e-9);
+  const g = mkh({ zones: [Z({ kind: 'poison' })] }); hrun(g, 20, { guard: i => (i === 0 ? 0.5 : 0) }); near(g.hz.exposure[0].poison, 0.5, 1e-9, 'ward-jellegű védelem felezi a plafont');
+  eq(hazardView(null, 0).length, 0); eq(hazardView(g.hz, 9).length, 0); eq(hazardView(mkh({ zones: [] }).hz, 0).length, 0, 'nincs kitettség -> üres nézet');
+  killHealth(g.healths[0]); stepHazards(g.hz, g.ps, 1 / 60, {}); eq(g.hz.exposure[0].poison, 0, 'a halál törli');
+  revive(g.healths[0], 0.5); hrun(g, 1); assert(g.hz.exposure[0].poison > 0, 'élesztés után újra gyűlik');
+});
+
+test('hazard: rajz – zóna-színezés, sáv-téglalapok, felirat; save/restore egyensúly, nézeten kívül nincs rajz, hibás bemenet', () => {
+  const ctx = rec(); ctx.arc = () => { ctx.arcs = (ctx.arcs || 0) + 1; }; ctx.beginPath = () => {}; ctx.fill = () => {}; ctx.strokeStyle = '';
+  const h = mkh({ zones: [Z({ x: 100, y: 100, r: 80 }), Z({ id: 'z2', kind: 'heat', shape: 'rect', x: 300, y: 50, w: 64, h: 32 }), Z({ id: 'z3', kind: 'dark', x: 9000, y: 9000 })] });
+  eq(drawHazardZones(ctx, h.hz, 0, 0, 480, 270), 2, 'a nézeten kívüli zóna nem rajzolódik'); eq(ctx.arcs, 1); eq(ctx.fills.length, 1); eq(ctx.depth, 0); assert(finite(ctx));
+  assert(ctx.fills[0].a > 0 && ctx.fills[0].a <= HAZARD_STYLE.zoneAlpha + 1e-9);
+  eq(drawHazardZones(rec(), h.hz, 8800, 8800, 480, 270), 1, 'csak a z3'); eq(drawHazardZones(ctx, null, 0, 0, 1, 1), 0); eq(drawHazardZones(null, h.hz, 0, 0, 1, 1), 0); eq(drawHazardZones(ctx, h.hz, NaN, 0, 1, 1), 0);
+  h.ps[0].x = 100; h.ps[0].y = 100; hrun(h, 10);
+  const bars = hazardBarRects(h.hz, h.ps[0], 0, 0, 0); eq(bars.length, 1); assert(bars[0].ratio > 0.5 && bars[0].ratio <= 1 && bars[0].w === HAZARD_STYLE.barW && bars[0].stage >= 1);
+  assert(bars[0].y > 100 + 12 && bars[0].x < 100, 'a láb alatt, középre igazítva');
+  eq(hazardBarRects(h.hz, null, 0, 0, 0).length, 0); eq(hazardBarRects(h.hz, { x: NaN, y: 0 }, 0, 0, 0).length, 0);
+  const c2 = rec(); eq(drawHazardMeters(c2, h.hz, h.ps, 0, 0, 480, 270, k => '<' + k + '>'), 1);
+  eq(c2.fills.length, 2, 'háttér + kitöltés'); eq(c2.texts.length, 4 - 2, 'árnyék + felirat'); assert(c2.texts[1].s === '<hazard.warn.cold>' && finite(c2) && c2.depth === 0, 'felirat: ' + c2.texts[1].s);
+  const c3 = rec(); eq(drawHazardMeters(c3, h.hz, h.ps, 5000, 5000, 480, 270), 0, 'nézeten kívül nincs rajz'); eq(c3.fills.length, 0);
+  eq(drawHazardMeters(rec(), h.hz, h.ps, -5000, -5000, 480, 270), 0, 'a nézettől balra/fölfelé álló játékos sem rajzolódik'); for (const [ax, ay] of [[-300, 0], [300, 0], [0, -300], [0, 300]]) eq(drawHazardMeters(rec(), h.hz, h.ps, ax, ay, 200, 200), 0, 'egy tengelyen kívül sem rajzolódik: ' + ax + ',' + ay);
+  eq(drawHazardMeters(rec(), h.hz, h.ps, 0, 0, 200, 200), 1, 'a nézetben rajzolódik'); eq(drawHazardMeters(c3, null, h.ps, 0, 0, 1, 1), 0); eq(drawHazardMeters(null, h.hz, h.ps, 0, 0, 1, 1), 0); eq(drawHazardMeters(c3, h.hz, 'x', 0, 0, 1, 1), 0);
+  const c4 = rec(); eq(drawHazardMeters(c4, h.hz, h.ps, 0, 0, 480, 270), 1); assert(c4.texts.length === 2 && /hazard|Hideg|Fázol/.test(c4.texts[1].s), 'alap fordító: a t() kulcs vagy szöveg');
+});
+
+test('hazard: smoke – 3600 kocka, két bolyongó játékos a zónák között, véletlen védelem/horog: invariánsok és determinizmus', () => {
+  function sim(seed) {
+    const rnd = lcg(seed), zones = [Z({ r: 300, band: 100 }), Z({ id: 'zd', kind: 'dark', x: 400, y: 0, r: 300 }), Z({ id: 'zp', kind: 'poison', x: 0, y: 400, r: 300, intensity: 0.7 }), Z({ id: 'zh', kind: 'heat', shape: 'rect', x: -400, y: -100, w: 500, h: 300 })];
+    const h = mkh({ zones, max: 3000 }); h.ps[0].x = 0; h.ps[1].x = 200; h.ps[1].y = 100;
+    const inv = [invWith('cloak'), invWith('lamp')]; let deaths = 0, evs = 0, maxStage = 0;
+    for (let f = 0; f < 3600; f++) {
+      if (rnd() < 0.0004) relieveHazards(h.hz, Math.floor(rnd() * 2), rnd()); // a beavatkozás a kocka ELEJÉN: a szint-invariáns a léptetés UTÁN áll
+      if (rnd() < 0.0002) clearHazards(h.hz, Math.floor(rnd() * 2));
+      for (const p of h.ps) { p.x += (rnd() - 0.5) * 12; p.y += (rnd() - 0.5) * 12; p.x = clamp2(p.x, -700, 700); p.y = clamp2(p.y, -500, 700); }
+      const ctx = { inventories: rnd() < 0.5 ? inv : undefined, lit: rnd() < 0.3 ? () => rnd() < 0.5 : undefined, guard: rnd() < 0.1 ? () => rnd() * 3 - 1 : undefined, ambient: rnd() < 0.05 ? () => ({ cold: rnd() }) : undefined };
+      evs += stepHazards(h.hz, h.ps, 1 / 60, ctx).length; stepStatuses(h.ss, 1 / 60);
+      for (const hh of h.healths) { if (hh.dead) { deaths++; revive(hh, 1); } }
+      for (let i = 0; i < 2; i++) for (const k of HAZARD_KINDS) {
+        const e = h.hz.exposure[i][k], s = h.hz.stage[i][k];
+        assert(Number.isFinite(e) && e >= 0 && e <= 1, 'kitettség: ' + e); assert(s === 0 || s === 1 || s === 2, 'szint');
+        if (s === 2) assert(e >= HAZARD_DEFS[k].harm - HAZARD_CONFIG.hyst - 1e-9, 'a 2. szint a küszöb körül'); if (s === 0) assert(e < HAZARD_DEFS[k].warn + 1e-9, 'szint 0: ' + e);
+        maxStage = Math.max(maxStage, s);
+      }
+      for (const hh of h.healths) assert(Number.isFinite(hh.hp) && hh.hp >= 0 && hh.hp <= hh.max, 'hp');
+    }
+    return { deaths, evs, maxStage, hp: h.healths.map(x => Math.round(x.hp * 1000)), ex: h.hz.exposure.map(o => HAZARD_KINDS.map(k => Math.round(o[k] * 1e6))), st: { ...h.hz.stats, damage: Math.round(h.hz.stats.damage * 1000) } };
+  }
+  const a = sim(88), b = sim(88);
+  eq(JSON.stringify(a), JSON.stringify(b), 'determinisztikus');
+  assert(a.evs > 20 && a.maxStage === 2 && a.st.pulses > 50 && a.st.damage > 0, 'a smoke lefedte a kimeneteket: ' + JSON.stringify(a.st));
+  assert(JSON.stringify(sim(89)) !== JSON.stringify(a), 'más seed, más eredmény');
+});
+function clamp2(v, a, b) { return v < a ? a : v > b ? b : v; }

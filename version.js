@@ -1,3 +1,3 @@
 // version.js – a futó verzió (a játék sarkában látszik)
-export const VERSION = 'S087';
-export const VERSION_DATE = '2026-12-03';
+export const VERSION = 'S088';
+export const VERSION_DATE = '2026-12-07';
